@@ -304,6 +304,32 @@ func run(cfg runConfig) (int, error) {
 		return 1, fmt.Errorf("fetching repo: %w", err)
 	}
 
+	// scanOpts is built once, before the trust shortcut, so the trust
+	// query's expected-check set is derived from the exact options object
+	// the real scan runs with. Building it from a separate literal could
+	// let a record written under a narrower configuration anchor trust
+	// for a broader invocation.
+	effectiveParanoiaLevel, _ := scan.ParseParanoia(effectiveParanoia)
+	scanOpts := scan.Options{
+		Paranoia:          effectiveParanoiaLevel,
+		Format:            cfg.Format,
+		LLMEndpoint:       cfg.LLMEndpoint,
+		LLMKey:            cfg.LLMKey,
+		LLMModel:          cfg.LLMModel,
+		DBPath:            cfg.DBPath,
+		InstalledSHA:      cfg.InstalledSHA,
+		InstalledToolHash: cfg.InstalledToolHash,
+		Force:             cfg.Force,
+		Offline:           cfg.Offline,
+		RepoPath:          cfg.SubPath,
+		GithubToken:       cfg.GithubToken,
+		GitlabToken:       cfg.GitlabToken,
+		LLMTimeout:        cfg.LLMTimeout,
+		Rules:             rs,
+		ToolManifest:      cfg.ToolManifest,
+		ToolBaseline:      cfg.ToolBaseline,
+	}
+
 	// Trust-fingerprint inputs: options that change which checks this
 	// invocation runs must be pinned into the audit trust query, or a PASS
 	// recorded under a narrower configuration could authorize a broader
@@ -316,8 +342,7 @@ func run(cfg runConfig) (int, error) {
 		// the full scan runs (and will surface the ignore-file error).
 		fmt.Fprintf(os.Stderr, "warning: cannot fingerprint operator ignore file: %v; audit trust lookup skipped\n", iodErr)
 	}
-	trustParanoia, _ := scan.ParseParanoia(effectiveParanoia)
-	expectedChecks := engine.BuildScannerNames(scan.Options{Paranoia: trustParanoia})
+	expectedChecks := engine.BuildScannerNames(scanOpts)
 	if llmRequested {
 		expectedChecks = append(expectedChecks, "llm")
 	}
@@ -371,29 +396,8 @@ func run(cfg runConfig) (int, error) {
 		// SHA differs (or no audit DB to verify against), proceed with full scan
 	}
 
-	// 7. Run scanners
-	effectiveParanoiaLevel, _ := scan.ParseParanoia(effectiveParanoia)
-
-	scanOpts := scan.Options{
-		Paranoia:          effectiveParanoiaLevel,
-		Format:            cfg.Format,
-		LLMEndpoint:       cfg.LLMEndpoint,
-		LLMKey:            cfg.LLMKey,
-		LLMModel:          cfg.LLMModel,
-		DBPath:            cfg.DBPath,
-		InstalledSHA:      cfg.InstalledSHA,
-		InstalledToolHash: cfg.InstalledToolHash,
-		Force:             cfg.Force,
-		Offline:           cfg.Offline,
-		RepoPath:          cfg.SubPath,
-		GithubToken:       cfg.GithubToken,
-		GitlabToken:       cfg.GitlabToken,
-		LLMTimeout:        cfg.LLMTimeout,
-		Rules:             rs,
-		ToolManifest:      cfg.ToolManifest,
-		ToolBaseline:      cfg.ToolBaseline,
-	}
-
+	// 7. Run scanners (scanOpts was built above the trust shortcut so the
+	// expected-check set and the real scanner list share one options object)
 	if err := emitter.Emit(engine.NewProgressEvent("scan", "Running security scanners...")); err != nil {
 		fmt.Fprintf(os.Stderr, "warning: failed to write progress: %v\n", err)
 	}

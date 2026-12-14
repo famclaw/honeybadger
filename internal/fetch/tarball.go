@@ -220,6 +220,14 @@ type archiveEntry struct {
 	content []byte
 }
 
+// Extraction caps for fetched archives. An archive is untrusted network
+// input: without a bound, a decompression bomb could OOM the process instead
+// of degrading. Vars (not consts) so tests can lower them.
+var (
+	maxArchiveEntryBytes = int64(64) << 20  // 64 MiB per entry
+	maxArchiveTotalBytes = int64(256) << 20 // 256 MiB total expanded
+)
+
 // archiveScope records how many entries an archive selection covered, so
 // Fetch can fail closed on a genuinely empty selection without warning on
 // archives whose entries are all legitimately out of scan scope (binary).
@@ -238,6 +246,7 @@ func extractTarGz(data []byte, subPath string) (map[string][]byte, archiveScope,
 
 	tr := tar.NewReader(gzr)
 	var entries []archiveEntry
+	var totalRead int64
 	for {
 		hdr, err := tr.Next()
 		if err == io.EOF {
@@ -251,9 +260,16 @@ func extractTarGz(data []byte, subPath string) (map[string][]byte, archiveScope,
 			continue
 		}
 
-		content, err := io.ReadAll(tr)
+		content, err := io.ReadAll(io.LimitReader(tr, maxArchiveEntryBytes+1))
 		if err != nil {
 			return nil, archiveScope{}, fmt.Errorf("reading file %s: %w", hdr.Name, err)
+		}
+		if int64(len(content)) > maxArchiveEntryBytes {
+			return nil, archiveScope{}, fmt.Errorf("tar entry %s exceeds %d-byte per-entry limit", hdr.Name, maxArchiveEntryBytes)
+		}
+		totalRead += int64(len(content))
+		if totalRead > maxArchiveTotalBytes {
+			return nil, archiveScope{}, fmt.Errorf("tar.gz expands beyond %d-byte total limit (possible decompression bomb)", maxArchiveTotalBytes)
 		}
 		entries = append(entries, archiveEntry{name: hdr.Name, content: content})
 	}
@@ -277,6 +293,7 @@ func extractZip(data []byte, subPath string) (map[string][]byte, archiveScope, [
 
 	var entries []archiveEntry
 	var warnings []CoverageWarning
+	var totalRead int64
 	for _, f := range zr.File {
 		if f.FileInfo().IsDir() {
 			continue
@@ -293,7 +310,7 @@ func extractZip(data []byte, subPath string) (map[string][]byte, archiveScope, [
 			})
 			continue
 		}
-		content, rerr := io.ReadAll(rc)
+		content, rerr := io.ReadAll(io.LimitReader(rc, maxArchiveEntryBytes+1))
 		rc.Close()
 		if rerr != nil {
 			warnings = append(warnings, CoverageWarning{
@@ -304,6 +321,13 @@ func extractZip(data []byte, subPath string) (map[string][]byte, archiveScope, [
 				Message:  fmt.Sprintf("ZIP entry %s could not be read and was not scanned: %v", f.Name, rerr),
 			})
 			continue
+		}
+		if int64(len(content)) > maxArchiveEntryBytes {
+			return nil, archiveScope{}, warnings, fmt.Errorf("zip entry %s exceeds %d-byte per-entry limit", f.Name, maxArchiveEntryBytes)
+		}
+		totalRead += int64(len(content))
+		if totalRead > maxArchiveTotalBytes {
+			return nil, archiveScope{}, warnings, fmt.Errorf("zip expands beyond %d-byte total limit (possible decompression bomb)", maxArchiveTotalBytes)
 		}
 		entries = append(entries, archiveEntry{name: f.Name, content: content})
 	}

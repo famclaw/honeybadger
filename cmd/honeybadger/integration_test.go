@@ -408,6 +408,60 @@ func TestCLI_OperatorIgnoreFilePinsTrust(t *testing.T) {
 	}
 }
 
+// Regression: the trust query's expected-check set must be derived from the
+// same options object the real scan runs with, and a recorded PASS that is
+// missing any expected check must not anchor reuse.
+func TestCLI_RecordMissingExpectedCheckNotTrusted(t *testing.T) {
+	dir := testfixture.WriteToDir(t, testfixture.CleanRepo())
+	dbPath := filepath.Join(t.TempDir(), "audit.jsonl")
+	installedSHA := engine.ComputeRepoHash(testfixture.CleanRepo())
+
+	// Run 1: full scan records a trusted PASS with every expected check.
+	cmd1 := exec.Command(testBinary, "scan", dir,
+		"--db", dbPath,
+		"--paranoia", "family", "--format", "ndjson", "--offline")
+	out1, _ := cmd1.CombinedOutput()
+	if verdict, _ := findResultEvent(t, out1)["verdict"].(string); verdict != "PASS" {
+		t.Fatalf("run1 verdict = %q, want PASS\n%s", verdict, out1)
+	}
+
+	// Strip one expected check from the recorded provenance: the record is
+	// no longer complete for a family-paranoia invocation.
+	data := mustReadFile(t, dbPath)
+	var rec map[string]any
+	if err := json.Unmarshal(data, &rec); err != nil {
+		t.Fatalf("audit record is not JSON: %v\n%s", err, data)
+	}
+	prov, _ := rec["provenance"].(map[string]any)
+	checks, _ := prov["checks"].(map[string]any)
+	if len(checks) == 0 {
+		t.Fatalf("record has no provenance checks: %s", data)
+	}
+	for k := range checks {
+		delete(checks, k)
+		break
+	}
+	edited, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dbPath, append(edited, '\n'), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Run 2: matching digest but the record is missing an expected check,
+	// so trust must not fire and the scan must run for real.
+	cmd2 := exec.Command(testBinary, "scan", dir,
+		"--db", dbPath,
+		"--installed-sha", installedSHA,
+		"--paranoia", "family", "--format", "ndjson", "--offline")
+	out2, _ := cmd2.CombinedOutput()
+	result2 := findResultEvent(t, out2)
+	if reasoning, _ := result2["reasoning"].(string); strings.Contains(reasoning, "trusted prior PASS record") {
+		t.Errorf("record missing an expected check anchored reuse: %q\n%s", reasoning, out2)
+	}
+}
+
 // Regression (finding #13): a requested LLM analysis that fails must be
 // tracked as a failed check, downgrading the verdict to INCOMPLETE (exit 4)
 // instead of letting static findings earn an unqualified PASS.

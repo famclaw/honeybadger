@@ -1,14 +1,17 @@
 package fetch
 
 import (
+	"archive/tar"
 	"archive/zip"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/binary"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -376,6 +379,98 @@ func TestFetch_EmptyScopeYieldsCoverageWarning(t *testing.T) {
 			}
 		})
 	}
+}
+
+// buildTarGz returns a gzipped tar archive holding the given entries as
+// regular files, in order.
+func buildTarGz(t *testing.T, entries [][2]string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gzw := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gzw)
+	for _, e := range entries {
+		if err := tw.WriteHeader(&tar.Header{Name: e[0], Mode: 0o644, Size: int64(len(e[1])), Typeflag: tar.TypeReg}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write([]byte(e[1])); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gzw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+// setArchiveCaps lowers the package-level extraction caps for one test and
+// restores them afterwards. Tests must not run in parallel while caps are
+// lowered.
+func setArchiveCaps(t *testing.T, entry, total int64) {
+	t.Helper()
+	origEntry, origTotal := maxArchiveEntryBytes, maxArchiveTotalBytes
+	maxArchiveEntryBytes, maxArchiveTotalBytes = entry, total
+	t.Cleanup(func() {
+		maxArchiveEntryBytes, maxArchiveTotalBytes = origEntry, origTotal
+	})
+}
+
+// An archive entry (or the sum of its entries) larger than the caps must be
+// rejected instead of exhausting memory: fetched archives are untrusted
+// network input and a decompression bomb must fail closed.
+func TestExtractArchive_SizeCaps(t *testing.T) {
+	t.Run("tar entry cap", func(t *testing.T) {
+		setArchiveCaps(t, 16, 1<<20)
+		raw := buildTarGz(t, [][2]string{{"repo-main/big.txt", strings.Repeat("x", 64)}})
+		if _, _, err := extractTarGz(raw, ""); err == nil || !strings.Contains(err.Error(), "per-entry limit") {
+			t.Errorf("tar entry over cap not rejected: %v", err)
+		}
+	})
+	t.Run("tar total cap", func(t *testing.T) {
+		setArchiveCaps(t, 1<<20, 100)
+		raw := buildTarGz(t, [][2]string{
+			{"repo-main/a.txt", strings.Repeat("a", 60)},
+			{"repo-main/b.txt", strings.Repeat("b", 60)},
+		})
+		if _, _, err := extractTarGz(raw, ""); err == nil || !strings.Contains(err.Error(), "total limit") {
+			t.Errorf("tar total over cap not rejected: %v", err)
+		}
+	})
+	t.Run("zip entry cap", func(t *testing.T) {
+		setArchiveCaps(t, 16, 1<<20)
+		raw := buildStoredZip(t, "repo-main/big.txt", strings.Repeat("x", 64))
+		if _, _, _, err := extractZip(raw, ""); err == nil || !strings.Contains(err.Error(), "per-entry limit") {
+			t.Errorf("zip entry over cap not rejected: %v", err)
+		}
+	})
+	t.Run("zip total cap", func(t *testing.T) {
+		setArchiveCaps(t, 1<<20, 100)
+		raw := buildStoredZip(t, "repo-main/big.txt", strings.Repeat("x", 150))
+		if _, _, _, err := extractZip(raw, ""); err == nil || !strings.Contains(err.Error(), "total limit") {
+			t.Errorf("zip total over cap not rejected: %v", err)
+		}
+	})
+	t.Run("under caps passes", func(t *testing.T) {
+		setArchiveCaps(t, 1<<20, 1<<20)
+		tarRaw := buildTarGz(t, [][2]string{{"repo-main/a.txt", "hello"}})
+		files, _, err := extractTarGz(tarRaw, "")
+		if err != nil {
+			t.Fatalf("tar.gz under caps: %v", err)
+		}
+		if string(files["a.txt"]) != "hello" {
+			t.Errorf("tar.gz content mismatch: %q", files["a.txt"])
+		}
+		zipRaw := buildStoredZip(t, "repo-main/a.txt", "hello")
+		files, _, _, err = extractZip(zipRaw, "")
+		if err != nil {
+			t.Fatalf("zip under caps: %v", err)
+		}
+		if string(files["a.txt"]) != "hello" {
+			t.Errorf("zip content mismatch: %q", files["a.txt"])
+		}
+	})
 }
 
 func keysOf(m map[string][]byte) []string {
