@@ -195,6 +195,17 @@ type runConfig struct {
 	NoCache           bool
 }
 
+// resolveCacheDir returns the resume-cache directory: empty when caching is
+// disabled (--no-cache on the CLI, no_cache over MCP), otherwise the location
+// from fetch.DefaultCacheDir, where a set-but-empty HONEYBADGER_CACHE_DIR is
+// also an explicit opt-out.
+func resolveCacheDir(disabled bool) string {
+	if disabled {
+		return ""
+	}
+	return fetch.DefaultCacheDir()
+}
+
 func run(cfg runConfig) (int, error) {
 	start := time.Now()
 	ctx := context.Background()
@@ -277,10 +288,7 @@ func run(cfg runConfig) (int, error) {
 	// already-fetched files instead of starting over. --no-cache or an empty
 	// HONEYBADGER_CACHE_DIR disables persistence entirely; a non-empty
 	// HONEYBADGER_CACHE_DIR relocates it.
-	cacheDir := fetch.DefaultCacheDir()
-	if cfg.NoCache {
-		cacheDir = ""
-	}
+	cacheDir := resolveCacheDir(cfg.NoCache)
 	fetchOpts := fetch.FetchOptions{
 		GithubToken: cfg.GithubToken,
 		GitlabToken: cfg.GitlabToken,

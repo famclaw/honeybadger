@@ -169,14 +169,14 @@ func TestGitHubQuotaExhaustionStopsEarly(t *testing.T) {
 			successes:         3,
 			wantContentReqs:   4,
 			wantFiles:         3,
-			wantWarnSubstring: []string{"quota", "resume", "abc123def456"},
+			wantWarnSubstring: []string{"quota", "resume", "abc123def456", "github-health"},
 		},
 		{
 			name:              "exhaustion before any file",
 			successes:         0,
 			wantContentReqs:   1,
 			wantFiles:         0,
-			wantWarnSubstring: []string{"quota", "resume"},
+			wantWarnSubstring: []string{"quota", "resume", "github-health"},
 		},
 	}
 
@@ -429,6 +429,9 @@ func TestGitHubPartialRepoHasFetchedAt(t *testing.T) {
 	}
 	if repo.FetchedAt.IsZero() {
 		t.Error("partial repo FetchedAt is zero; downstream staleness reporting would break")
+	}
+	if !strings.Contains(allWarningsText(repo), "unavailable") {
+		t.Errorf("partial repo warning must explicitly mark unavailable metadata fields:\n%s", allWarningsText(repo))
 	}
 }
 

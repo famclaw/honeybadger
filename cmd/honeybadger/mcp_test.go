@@ -47,7 +47,7 @@ func TestMCPServerToolRegistered(t *testing.T) {
 	// Verify the tool has the expected input schema properties
 	props := tool.InputSchema.Properties
 
-	expectedProps := []string{"repo_url", "paranoia", "installed_sha", "installed_tool_hash", "path"}
+	expectedProps := []string{"repo_url", "paranoia", "installed_sha", "installed_tool_hash", "path", "no_cache"}
 	for _, prop := range expectedProps {
 		if _, exists := props[prop]; !exists {
 			t.Errorf("missing property %q in input schema", prop)

@@ -73,7 +73,7 @@ func (g *GitHubFetcher) Fetch(ctx context.Context, url string, opts FetchOptions
 					Type:     "coverage-incomplete",
 					Severity: "HIGH",
 					Check:    "github-quota",
-					Message:  fmt.Sprintf("GitHub API quota exhausted before repo metadata could be fetched; nothing was scanned. %s", g.quotaResumeHint()),
+					Message:  fmt.Sprintf("GitHub API quota exhausted before repo metadata could be fetched; nothing was scanned and repository metadata and health signals are unavailable — zero-valued age, staleness, contributor and risk-issue fields are unknown, not observed values. %s", g.quotaResumeHint()),
 				}},
 			}, nil
 		}
@@ -284,6 +284,16 @@ func (g *GitHubFetcher) Fetch(ctx context.Context, url string, opts FetchOptions
 	if !g.quota.stopped() {
 		contributors = g.fetchContributorsCount(ctx, owner, repoName, token)
 		riskIssues = g.fetchRiskIssues(ctx, owner, repoName, token)
+	} else {
+		// Mark the skipped signals explicitly: zero contributors and no risk
+		// issues mean "unknown", not "observed zero", and reports must not
+		// read them as evidence about the repo.
+		repo.CoverageWarnings = append(repo.CoverageWarnings, CoverageWarning{
+			Type:     "coverage-incomplete",
+			Severity: "MEDIUM",
+			Check:    "github-health",
+			Message:  "Health signals (contributor count, risk-issue search) were skipped because the GitHub API quota is exhausted; Contributors and IssuesMentioningRisk are unknown, not observed zeros",
+		})
 	}
 
 	now := time.Now()

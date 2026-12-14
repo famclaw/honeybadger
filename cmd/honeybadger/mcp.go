@@ -50,6 +50,9 @@ func newMCPServer(rulesDir string) *server.MCPServer {
 		mcp.WithString("ignore_file",
 			mcp.Description("Operator-supplied .honeybadgerignore policy path"),
 		),
+		mcp.WithBoolean("no_cache",
+			mcp.Description("Disable the commit-pinned resume cache so fetched repository source is not persisted to disk (default false)"),
+		),
 	)
 
 	s.AddTool(tool, func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -72,6 +75,7 @@ func handleScan(ctx context.Context, req mcp.CallToolRequest, rulesDir string) (
 	subPath := req.GetString("path", "")
 	ignoreFile := req.GetString("ignore_file", "")
 	trustTargetIgnore := req.GetBool("trust_target_ignore", false)
+	noCache := req.GetBool("no_cache", false)
 
 	githubToken := os.Getenv("GITHUB_TOKEN")
 	gitlabToken := os.Getenv("GITLAB_TOKEN")
@@ -79,7 +83,7 @@ func handleScan(ctx context.Context, req mcp.CallToolRequest, rulesDir string) (
 	llmKey := os.Getenv("HONEYBADGER_LLM_KEY")
 	llmModel := os.Getenv("HONEYBADGER_LLM_MODEL")
 
-	result, err := runScan(ctx, repoURL, paranoiaStr, installedSHA, installedToolHash, subPath, githubToken, gitlabToken, llmEndpoint, llmKey, llmModel, rulesDir, ignoreFile, trustTargetIgnore)
+	result, err := runScan(ctx, repoURL, paranoiaStr, installedSHA, installedToolHash, subPath, githubToken, gitlabToken, llmEndpoint, llmKey, llmModel, rulesDir, ignoreFile, trustTargetIgnore, noCache)
 	if err != nil {
 		return mcp.NewToolResultError(fmt.Sprintf("scan failed: %v", err)), nil
 	}
@@ -93,7 +97,7 @@ func handleScan(ctx context.Context, req mcp.CallToolRequest, rulesDir string) (
 }
 
 // runScan executes the full scan pipeline and returns the result map.
-func runScan(ctx context.Context, repoURL, paranoiaStr, installedSHA, installedToolHash, subPath, githubToken, gitlabToken, llmEndpoint, llmKey, llmModel, rulesDir string, ignoreFile string, trustTargetIgnore bool) (map[string]any, error) {
+func runScan(ctx context.Context, repoURL, paranoiaStr, installedSHA, installedToolHash, subPath, githubToken, gitlabToken, llmEndpoint, llmKey, llmModel, rulesDir string, ignoreFile string, trustTargetIgnore, noCache bool) (map[string]any, error) {
 	start := time.Now()
 
 	// Load rules: flag > env var > default
@@ -122,7 +126,9 @@ func runScan(ctx context.Context, repoURL, paranoiaStr, installedSHA, installedT
 		GithubToken: githubToken,
 		GitlabToken: gitlabToken,
 		SubPath:     subPath,
-		CacheDir:    fetch.DefaultCacheDir(),
+		// no_cache (or an empty HONEYBADGER_CACHE_DIR) disables persistence of
+		// fetched repository source; see resolveCacheDir.
+		CacheDir: resolveCacheDir(noCache),
 	}
 
 	repo, err := fetcher.Fetch(ctx, repoURL, fetchOpts)
