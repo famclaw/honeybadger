@@ -1,0 +1,422 @@
+package fetch
+
+import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+	"unicode/utf16"
+)
+
+// fakeSecret builds a fixture secret at runtime so scanners and push
+// protection never see a literal credential in source.
+func fakeSecret() string {
+	parts := []string{"hk_live_", "5f2a", "c81d", "94be", "77a0", "e35c", "1d92"}
+	s := ""
+	for _, p := range parts {
+		s += p
+	}
+	return s
+}
+
+func utf16LEBOM(s string) []byte {
+	return utf16BOM(s, binary.LittleEndian)
+}
+
+func utf16BEBOM(s string) []byte {
+	return utf16BOM(s, binary.BigEndian)
+}
+
+func utf16BOM(s string, order binary.ByteOrder) []byte {
+	var bom []byte
+	if order == binary.LittleEndian {
+		bom = []byte{0xFF, 0xFE}
+	} else {
+		bom = []byte{0xFE, 0xFF}
+	}
+	out := append([]byte{}, bom...)
+	for _, r := range utf16.Encode([]rune(s)) {
+		var u2 [2]byte
+		order.PutUint16(u2[:], r)
+		out = append(out, u2[:]...)
+	}
+	return out
+}
+
+func buildTarGz(t *testing.T, entries [][2]string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gw := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gw)
+	for _, e := range entries {
+		hdr := &tar.Header{Name: e[0], Mode: 0644, Size: int64(len(e[1]))}
+		if err := tw.WriteHeader(hdr); err != nil {
+			t.Fatalf("tar WriteHeader: %v", err)
+		}
+		if _, err := tw.Write([]byte(e[1])); err != nil {
+			t.Fatalf("tar Write: %v", err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("tar Close: %v", err)
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatalf("gzip Close: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func serveTarGz(t *testing.T, data []byte, calls *int32) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(calls, 1)
+		w.Header().Set("Content-Type", "application/gzip")
+		w.Write(data)
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// --- Finding #4: SubPath containment and symlink escape ---
+
+func TestLocalFetcherSubPathTraversalRejected(t *testing.T) {
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(filepath.Join(repoDir, "sub"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "sub", "inner.go"), []byte("package sub\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	secretFile := filepath.Join(tmp, "outside.txt")
+	if err := os.WriteFile(secretFile, []byte(fakeSecret()), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	fetcher := &LocalFetcher{}
+	for _, sub := range []string{"../", "../../etc", "../repo/../outside.txt"} {
+		repo, err := fetcher.Fetch(context.Background(), repoDir, FetchOptions{SubPath: sub})
+		if err == nil {
+			t.Errorf("SubPath %q: expected rejection, got success with %d files (keys: %v)", sub, len(repo.Files), fileKeys(repo.Files))
+			continue
+		}
+		if !strings.Contains(err.Error(), "escapes") {
+			t.Errorf("SubPath %q: error %q does not mention escape", sub, err)
+		}
+	}
+}
+
+func TestLocalFetcherSymlinkEscapeSkipped(t *testing.T) {
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(repoDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	secretFile := filepath.Join(tmp, "outside.txt")
+	if err := os.WriteFile(secretFile, []byte(fakeSecret()), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "main.go"), []byte("package main\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(secretFile, filepath.Join(repoDir, "link.txt")); err != nil {
+		t.Fatal(err)
+	}
+
+	repo, err := (&LocalFetcher{}).Fetch(context.Background(), repoDir, FetchOptions{})
+	if err != nil {
+		t.Fatalf("Fetch failed: %v", err)
+	}
+	if _, ok := repo.Files["main.go"]; !ok {
+		t.Error("Files missing main.go")
+	}
+	if content, ok := repo.Files["link.txt"]; ok {
+		t.Errorf("escaping symlink was read with host permissions; content %q leaked into findings", string(content))
+	}
+}
+
+// --- Finding #6: tarball destination policy (SSRF) ---
+
+func TestTarballFetcherBlocksPrivateDestinationByDefault(t *testing.T) {
+	var calls int32
+	srv := serveTarGz(t, buildTarGz(t, [][2]string{{"note.txt", "hello\n"}}), &calls)
+
+	_, err := (&TarballFetcher{}).Fetch(context.Background(), srv.URL+"/archive.tar.gz", FetchOptions{})
+	if err == nil {
+		t.Fatal("expected private destination to be blocked by default policy")
+	}
+	if !strings.Contains(err.Error(), "blocked") {
+		t.Errorf("error %q does not report a policy block", err)
+	}
+	if got := atomic.LoadInt32(&calls); got != 0 {
+		t.Errorf("blocked request reached the server %d time(s)", got)
+	}
+}
+
+func TestTarballFetcherAllowedCIDRPermitsLoopback(t *testing.T) {
+	t.Setenv("HONEYBADGER_TARBALL_ALLOWED_CIDRS", "127.0.0.0/8")
+	var calls int32
+	srv := serveTarGz(t, buildTarGz(t, [][2]string{{"note.txt", "hello\n"}}), &calls)
+
+	repo, err := (&TarballFetcher{}).Fetch(context.Background(), srv.URL+"/archive.tar.gz", FetchOptions{})
+	if err != nil {
+		t.Fatalf("Fetch with explicit allow-CIDR failed: %v", err)
+	}
+	if string(repo.Files["note.txt"]) != "hello\n" {
+		t.Errorf("note.txt = %q, want %q", string(repo.Files["note.txt"]), "hello\n")
+	}
+}
+
+func TestTarballFetcherRedirectToDisallowedInternalBlocked(t *testing.T) {
+	t.Setenv("HONEYBADGER_TARBALL_ALLOWED_CIDRS", "127.0.0.1/32")
+
+	var internalCalls int32
+	ln, err := net.Listen("tcp", "127.0.0.2:0")
+	if err != nil {
+		t.Skipf("cannot bind 127.0.0.2 on this host: %v", err)
+	}
+	inner := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&internalCalls, 1)
+		w.Write(buildTarGz(t, [][2]string{{"note.txt", "internal\n"}}))
+	}))
+	inner.Listener = ln
+	inner.Start()
+	t.Cleanup(inner.Close)
+
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, inner.URL+"/archive.tar.gz", http.StatusFound)
+	}))
+	t.Cleanup(redirector.Close)
+
+	_, err = (&TarballFetcher{}).Fetch(context.Background(), redirector.URL+"/archive.tar.gz", FetchOptions{})
+	if err == nil {
+		t.Fatal("redirect to disallowed internal address was followed")
+	}
+	if !strings.Contains(err.Error(), "blocked") {
+		t.Errorf("error %q does not report a policy block", err)
+	}
+	if got := atomic.LoadInt32(&internalCalls); got != 0 {
+		t.Errorf("redirect target received %d request(s)", got)
+	}
+}
+
+// --- Finding #7: archive size / entry budgets ---
+
+func TestTarballFetcherDownloadCap(t *testing.T) {
+	t.Setenv("HONEYBADGER_TARBALL_ALLOWED_CIDRS", "127.0.0.0/8")
+	t.Setenv("HONEYBADGER_MAX_ARCHIVE_BYTES", "64")
+	var calls int32
+	big := bytes.Repeat([]byte("x"), 4096)
+	srv := serveTarGz(t, buildTarGz(t, [][2]string{{"big.txt", string(big)}}), &calls)
+
+	_, err := (&TarballFetcher{}).Fetch(context.Background(), srv.URL+"/archive.tar.gz", FetchOptions{})
+	if err == nil {
+		t.Fatal("oversized download succeeded; cap not enforced")
+	}
+	if !strings.Contains(err.Error(), "download") || !strings.Contains(err.Error(), "limit") {
+		t.Errorf("error %q does not report an honest download-limit breach", err)
+	}
+}
+
+func TestTarballFetcherExpandedCap(t *testing.T) {
+	t.Setenv("HONEYBADGER_TARBALL_ALLOWED_CIDRS", "127.0.0.0/8")
+	t.Setenv("HONEYBADGER_MAX_EXPANDED_BYTES", "100")
+	var calls int32
+	expanded := bytes.Repeat([]byte("y"), 5000)
+	srv := serveTarGz(t, buildTarGz(t, [][2]string{{"expanded.txt", string(expanded)}}), &calls)
+
+	_, err := (&TarballFetcher{}).Fetch(context.Background(), srv.URL+"/archive.tar.gz", FetchOptions{})
+	if err == nil {
+		t.Fatal("oversized expanded content succeeded; cap not enforced")
+	}
+	if !strings.Contains(err.Error(), "expanded") || !strings.Contains(err.Error(), "limit") {
+		t.Errorf("error %q does not report an honest expanded-limit breach", err)
+	}
+}
+
+func TestTarballFetcherEntryCountCap(t *testing.T) {
+	t.Setenv("HONEYBADGER_TARBALL_ALLOWED_CIDRS", "127.0.0.0/8")
+	t.Setenv("HONEYBADGER_MAX_ARCHIVE_ENTRIES", "2")
+	var calls int32
+	entries := make([][2]string, 0, 5)
+	for i := 0; i < 5; i++ {
+		entries = append(entries, [2]string{fmt.Sprintf("f%d.txt", i), "data\n"})
+	}
+	srv := serveTarGz(t, buildTarGz(t, entries), &calls)
+
+	_, err := (&TarballFetcher{}).Fetch(context.Background(), srv.URL+"/archive.tar.gz", FetchOptions{})
+	if err == nil {
+		t.Fatal("archive with too many entries succeeded; entry cap not enforced")
+	}
+	if !strings.Contains(err.Error(), "entr") || !strings.Contains(err.Error(), "limit") {
+		t.Errorf("error %q does not report an honest entry-limit breach", err)
+	}
+}
+
+// --- Finding #12: encoding:none raw fallback + UTF-16 BOM text ---
+
+func TestGitHubFetcherEncodingNoneRawFallback(t *testing.T) {
+	rawContent := []byte("package main\n\nfunc main() {}\n")
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/repos/test-owner/test-repo", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{
+			"default_branch": "main",
+			"created_at":     time.Now().AddDate(-1, 0, 0).Format(time.RFC3339),
+			"pushed_at":      time.Now().AddDate(0, 0, -1).Format(time.RFC3339),
+		})
+	})
+	mux.HandleFunc("/repos/test-owner/test-repo/git/trees/main", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{
+			"tree": []map[string]string{{"path": "big.txt", "type": "blob"}},
+		})
+	})
+	mux.HandleFunc("/repos/test-owner/test-repo/contents/", func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.Header.Get("Accept"), "application/vnd.github.raw") {
+			w.Write(rawContent)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{"encoding": "none"})
+	})
+	mux.HandleFunc("/repos/test-owner/test-repo/contributors", func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`[]`))
+	})
+	mux.HandleFunc("/search/issues", func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"items": []}`))
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	fetcher := &GitHubFetcher{BaseURL: srv.URL}
+	repo, err := fetcher.Fetch(context.Background(), "https://github.com/test-owner/test-repo", FetchOptions{})
+	if err != nil {
+		t.Fatalf("Fetch failed: %v", err)
+	}
+	if got := string(repo.Files["big.txt"]); got != string(rawContent) {
+		t.Errorf("big.txt = %q, want raw fallback content %q (coverage warnings: %+v)", got, string(rawContent), repo.CoverageWarnings)
+	}
+}
+
+func TestGitHubFetcherRawFallbackBoundedBySizeCap(t *testing.T) {
+	t.Setenv("HONEYBADGER_MAX_FILE_BYTES", "10")
+
+	rawContent := bytes.Repeat([]byte("z"), 100)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/repos/test-owner/test-repo", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{
+			"default_branch": "main",
+			"created_at":     time.Now().AddDate(-1, 0, 0).Format(time.RFC3339),
+			"pushed_at":      time.Now().AddDate(0, 0, -1).Format(time.RFC3339),
+		})
+	})
+	mux.HandleFunc("/repos/test-owner/test-repo/git/trees/main", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{
+			"tree": []map[string]string{{"path": "big.txt", "type": "blob"}},
+		})
+	})
+	mux.HandleFunc("/repos/test-owner/test-repo/contents/", func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.Header.Get("Accept"), "application/vnd.github.raw") {
+			w.Write(rawContent)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{"encoding": "none"})
+	})
+	mux.HandleFunc("/repos/test-owner/test-repo/contributors", func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`[]`))
+	})
+	mux.HandleFunc("/search/issues", func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"items": []}`))
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	fetcher := &GitHubFetcher{BaseURL: srv.URL}
+	repo, err := fetcher.Fetch(context.Background(), "https://github.com/test-owner/test-repo", FetchOptions{})
+	if err != nil {
+		t.Fatalf("Fetch failed: %v", err)
+	}
+	if _, ok := repo.Files["big.txt"]; ok {
+		t.Error("oversized raw fallback content was not rejected by the size cap")
+	}
+	highWarn := false
+	for _, cw := range repo.CoverageWarnings {
+		if cw.Severity == "HIGH" && strings.Contains(cw.Message, "size cap") {
+			highWarn = true
+		}
+	}
+	if !highWarn {
+		t.Errorf("expected HIGH size-cap coverage warning, got %+v", repo.CoverageWarnings)
+	}
+}
+
+func TestLocalFetcherUTF16BOMTextScanned(t *testing.T) {
+	tmp := t.TempDir()
+	secret := fakeSecret()
+	content := "api_key = \"" + secret + "\"\n"
+	if err := os.WriteFile(filepath.Join(tmp, "utf16le.txt"), utf16LEBOM(content), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tmp, "utf16be.txt"), utf16BEBOM(content), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	repo, err := (&LocalFetcher{}).Fetch(context.Background(), tmp, FetchOptions{})
+	if err != nil {
+		t.Fatalf("Fetch failed: %v", err)
+	}
+	for _, name := range []string{"utf16le.txt", "utf16be.txt"} {
+		got, ok := repo.Files[name]
+		if !ok {
+			t.Errorf("%s was silently classified binary and omitted from the scan", name)
+			continue
+		}
+		if string(got) != content {
+			t.Errorf("%s decoded to %q, want %q", name, string(got), content)
+		}
+	}
+}
+
+func TestTarballUTF16BOMTextScanned(t *testing.T) {
+	t.Setenv("HONEYBADGER_TARBALL_ALLOWED_CIDRS", "127.0.0.0/8")
+	secret := fakeSecret()
+	content := "token = \"" + secret + "\"\n"
+	entries := [][2]string{
+		{"utf16le.txt", string(utf16LEBOM(content))},
+		{"utf16be.txt", string(utf16BEBOM(content))},
+	}
+	var calls int32
+	srv := serveTarGz(t, buildTarGz(t, entries), &calls)
+
+	repo, err := (&TarballFetcher{}).Fetch(context.Background(), srv.URL+"/archive.tar.gz", FetchOptions{})
+	if err != nil {
+		t.Fatalf("Fetch failed: %v", err)
+	}
+	for _, name := range []string{"utf16le.txt", "utf16be.txt"} {
+		got, ok := repo.Files[name]
+		if !ok {
+			t.Errorf("archived %s was silently classified binary and omitted from the scan", name)
+			continue
+		}
+		if string(got) != content {
+			t.Errorf("archived %s decoded to %q, want %q", name, string(got), content)
+		}
+	}
+}

@@ -278,7 +278,10 @@ func (g *GitHubFetcher) fetchFileContent(ctx context.Context, owner, repo, fileP
 		return nil, fmt.Errorf("decoding file content for %s: %w", filePath, err)
 	}
 	if data.Encoding != "base64" {
-		return nil, fmt.Errorf("unexpected encoding %q for %s", data.Encoding, filePath)
+		// GitHub returns encoding "none" (no inline content) for files above
+		// the API's inline limit. Fall back to a bounded raw retrieval on the
+		// same endpoint instead of dropping the file from coverage.
+		return g.fetchFileRaw(ctx, owner, repo, filePath, ref, token)
 	}
 	// GitHub base64 content may contain newlines
 	clean := strings.ReplaceAll(data.Content, "\n", "")
@@ -287,6 +290,39 @@ func (g *GitHubFetcher) fetchFileContent(ctx context.Context, owner, repo, fileP
 		return nil, fmt.Errorf("base64 decoding %s: %w", filePath, err)
 	}
 	return decoded, nil
+}
+
+// fetchFileRaw retrieves a file's raw content via the contents endpoint with
+// the raw media type, bounded by the configured per-file size cap.
+func (g *GitHubFetcher) fetchFileRaw(ctx context.Context, owner, repo, filePath, ref, token string) ([]byte, error) {
+	apiPath := fmt.Sprintf("/repos/%s/%s/contents/%s?ref=%s", owner, repo, filePath, url.QueryEscape(ref))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, g.baseURL()+apiPath, nil)
+	if err != nil {
+		return nil, fmt.Errorf("creating raw request for %s: %w", filePath, err)
+	}
+	req.Header.Set("Accept", "application/vnd.github.raw")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("raw fetching %s: %w", filePath, err)
+	}
+	defer resp.Body.Close()
+
+	maxBytes := maxFileBytes()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, int64(maxBytes)+1))
+	if err != nil {
+		return nil, fmt.Errorf("reading raw content for %s: %w", filePath, err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("raw fetch %s returned status %d: %s", filePath, resp.StatusCode, string(body))
+	}
+	if len(body) > maxBytes {
+		return nil, fmt.Errorf("file %s too large: raw content exceeds %d-byte size limit", filePath, maxBytes)
+	}
+	return body, nil
 }
 
 // fetchContributorsCount returns the number of contributors for a repo.
