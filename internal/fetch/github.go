@@ -277,19 +277,26 @@ func (g *GitHubFetcher) fetchFileContent(ctx context.Context, owner, repo, fileP
 	if err := json.Unmarshal(body, &data); err != nil {
 		return nil, fmt.Errorf("decoding file content for %s: %w", filePath, err)
 	}
-	if data.Encoding != "base64" {
+	switch data.Encoding {
+	case "base64":
+		// GitHub base64 content may contain newlines
+		clean := strings.ReplaceAll(data.Content, "\n", "")
+		decoded, err := base64.StdEncoding.DecodeString(clean)
+		if err != nil {
+			return nil, fmt.Errorf("base64 decoding %s: %w", filePath, err)
+		}
+		return decoded, nil
+	case "none":
 		// GitHub returns encoding "none" (no inline content) for files above
 		// the API's inline limit. Fall back to a bounded raw retrieval on the
 		// same endpoint instead of dropping the file from coverage.
 		return g.fetchFileRaw(ctx, owner, repo, filePath, ref, token)
+	default:
+		// Any other value means the response does not follow the contents
+		// API contract (truncated proxy payload, error body). Fail fast
+		// instead of probing the raw endpoint per file.
+		return nil, fmt.Errorf("github: unexpected content encoding %q for %s", data.Encoding, filePath)
 	}
-	// GitHub base64 content may contain newlines
-	clean := strings.ReplaceAll(data.Content, "\n", "")
-	decoded, err := base64.StdEncoding.DecodeString(clean)
-	if err != nil {
-		return nil, fmt.Errorf("base64 decoding %s: %w", filePath, err)
-	}
-	return decoded, nil
 }
 
 // fetchFileRaw retrieves a file's raw content via the contents endpoint with

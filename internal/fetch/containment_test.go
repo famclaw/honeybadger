@@ -352,6 +352,66 @@ func TestGitHubFetcherRawFallbackBoundedBySizeCap(t *testing.T) {
 	}
 }
 
+func TestGitHubFetcherUnexpectedEncodingFailsFast(t *testing.T) {
+	var rawRequests int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("/repos/test-owner/test-repo", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{
+			"default_branch": "main",
+			"created_at":     time.Now().AddDate(-1, 0, 0).Format(time.RFC3339),
+			"pushed_at":      time.Now().AddDate(0, 0, -1).Format(time.RFC3339),
+		})
+	})
+	mux.HandleFunc("/repos/test-owner/test-repo/git/trees/main", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{
+			"tree": []map[string]string{{"path": "big.txt", "type": "blob"}},
+		})
+	})
+	mux.HandleFunc("/repos/test-owner/test-repo/contents/", func(w http.ResponseWriter, r *http.Request) {
+		switch accept := r.Header.Get("Accept"); {
+		case accept == "application/vnd.github.raw+json":
+			atomic.AddInt32(&rawRequests, 1)
+			w.Write([]byte("package main\n"))
+		case strings.Contains(accept, "raw"):
+			http.Error(w, `{"message":"Not Acceptable"}`, http.StatusNotAcceptable)
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			json.NewEncoder(w).Encode(map[string]any{"encoding": "utf-8"})
+		}
+	})
+	mux.HandleFunc("/repos/test-owner/test-repo/contributors", func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`[]`))
+	})
+	mux.HandleFunc("/search/issues", func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"items": []}`))
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	fetcher := &GitHubFetcher{BaseURL: srv.URL}
+	repo, err := fetcher.Fetch(context.Background(), "https://github.com/test-owner/test-repo", FetchOptions{})
+	if err != nil {
+		t.Fatalf("Fetch failed: %v", err)
+	}
+	if _, ok := repo.Files["big.txt"]; ok {
+		t.Error("file with unexpected encoding was fetched; want fail-fast")
+	}
+	if got := atomic.LoadInt32(&rawRequests); got != 0 {
+		t.Errorf("raw endpoint probed %d time(s) for an unexpected encoding; want 0", got)
+	}
+	mediumWarn := false
+	for _, cw := range repo.CoverageWarnings {
+		if cw.Severity == "MEDIUM" && strings.Contains(cw.Message, "unexpected content encoding") {
+			mediumWarn = true
+		}
+	}
+	if !mediumWarn {
+		t.Errorf("expected MEDIUM coverage warning mentioning the unexpected encoding, got %+v", repo.CoverageWarnings)
+	}
+}
+
 func TestLocalFetcherGitRefSymlinkAndTraversalNotRead(t *testing.T) {
 	tmp := t.TempDir()
 	repoDir := filepath.Join(tmp, "repo")
