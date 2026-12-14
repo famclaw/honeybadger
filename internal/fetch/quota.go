@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -64,6 +65,11 @@ func (q *quotaTracker) observe(h http.Header) {
 		if n, err := strconv.Atoi(s); err == nil {
 			q.remaining = n
 			q.known = true
+			if n > 0 {
+				// Quota is available again (reset or a later run): clear the
+				// sticky flag so a reused fetcher does not skip every request.
+				q.exhausted = false
+			}
 		}
 	}
 	if s := h.Get("X-RateLimit-Reset"); s != "" {
@@ -129,15 +135,36 @@ func loadCachedFile(cacheDir, owner, repo, sha, path string) ([]byte, error) {
 	return os.ReadFile(cachedFilePath(cacheDir, owner, repo, sha, path))
 }
 
-// storeCachedFile writes fetched content to the resume cache. Entries are
-// owner-only (0700 dirs, 0600 files); cached content is repository source,
-// never credentials.
+// storeCachedFile writes fetched content to the resume cache atomically:
+// content lands in a temp file in the same directory and is renamed into
+// place, so an interrupted run can never leave a truncated entry that a
+// later resume would scan as complete. Entries are owner-only (0700 dirs,
+// 0600 files); cached content is repository source, never credentials.
 func storeCachedFile(cacheDir, owner, repo, sha, path string, content []byte) error {
 	p := cachedFilePath(cacheDir, owner, repo, sha, path)
-	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+	dir := filepath.Dir(p)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	return os.WriteFile(p, content, 0o600)
+	tmp, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(content); err != nil {
+		tmp.Close()
+		os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
+	if err := os.Chmod(tmpName, 0o600); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
+	return os.Rename(tmpName, p)
 }
 
 // pruneStaleCache removes cache entries for other commits of the same repo so
@@ -152,6 +179,20 @@ func pruneStaleCache(cacheDir, owner, repo, sha string) {
 	for _, e := range entries {
 		if e.IsDir() && e.Name() != keep {
 			os.RemoveAll(filepath.Join(dir, e.Name()))
+			continue
+		}
+		if e.IsDir() {
+			// Drop temp debris left by an interrupted atomic write inside the
+			// kept commit dir.
+			kept, err := os.ReadDir(filepath.Join(dir, e.Name()))
+			if err != nil {
+				continue
+			}
+			for _, f := range kept {
+				if !f.IsDir() && strings.HasPrefix(f.Name(), ".tmp-") {
+					os.Remove(filepath.Join(dir, e.Name(), f.Name()))
+				}
+			}
 		}
 	}
 }

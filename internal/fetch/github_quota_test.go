@@ -26,6 +26,7 @@ type quotaTestServer struct {
 	treePaths          []string
 	resetAt            int64
 	sha                string
+	metadataExhausted  bool
 }
 
 func (s *quotaTestServer) setSHA(sha string) {
@@ -48,6 +49,15 @@ func (s *quotaTestServer) handler() http.Handler {
 		w.Header().Set("X-RateLimit-Limit", "60")
 		w.Header().Set("X-RateLimit-Remaining", "50")
 		w.Header().Set("X-RateLimit-Reset", fmt.Sprintf("%d", s.resetAt))
+		s.mu.Lock()
+		metaExhausted := s.metadataExhausted
+		s.mu.Unlock()
+		if metaExhausted {
+			w.Header().Set("X-RateLimit-Remaining", "0")
+			w.WriteHeader(http.StatusForbidden)
+			w.Write([]byte(`{"message":"API rate limit exceeded"}`))
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]interface{}{
 			"default_branch": "main",
@@ -342,5 +352,95 @@ func TestGitHubResumeSkipsCachedFiles(t *testing.T) {
 				t.Errorf("run 2 should not report quota exhaustion:\n%s", allWarningsText(repo2))
 			}
 		})
+	}
+}
+
+// TestGitHubFetcherRecoversAfterQuotaReset verifies the quota tracker is
+// self-healing: a fetcher reused after the quota resets must not stay
+// permanently "stopped" and skip every file.
+func TestGitHubFetcherRecoversAfterQuotaReset(t *testing.T) {
+	srv, s := newQuotaTestServer(t, 3)
+	fetcher := &GitHubFetcher{BaseURL: srv.URL}
+
+	repo1, err := fetcher.Fetch(context.Background(), "https://github.com/test-owner/test-repo", FetchOptions{})
+	if err != nil {
+		t.Fatalf("run 1 Fetch failed: %v", err)
+	}
+	if len(repo1.Files) != 3 {
+		t.Fatalf("run 1 fetched %d files, want 3", len(repo1.Files))
+	}
+	if !strings.Contains(allWarningsText(repo1), "quota") {
+		t.Fatalf("run 1 should report quota exhaustion:\n%s", allWarningsText(repo1))
+	}
+
+	// Quota resets; the same fetcher instance is reused.
+	s.mu.Lock()
+	s.successesRemaining = 100
+	s.mu.Unlock()
+
+	repo2, err := fetcher.Fetch(context.Background(), "https://github.com/test-owner/test-repo", FetchOptions{})
+	if err != nil {
+		t.Fatalf("run 2 Fetch failed: %v", err)
+	}
+	if len(repo2.Files) != 8 {
+		t.Errorf("run 2 fetched %d files, want 8 (sticky quota flag not cleared?)", len(repo2.Files))
+	}
+	if strings.Contains(allWarningsText(repo2), "quota") {
+		t.Errorf("run 2 should not report quota exhaustion:\n%s", allWarningsText(repo2))
+	}
+}
+
+// TestGitHubPartialRepoHasFetchedAt verifies the quota-exhausted partial Repo
+// carries a real FetchedAt timestamp, so downstream staleness reporting does
+// not compute nonsense from the zero value.
+func TestGitHubPartialRepoHasFetchedAt(t *testing.T) {
+	srv, s := newQuotaTestServer(t, 0)
+	s.mu.Lock()
+	s.metadataExhausted = true
+	s.mu.Unlock()
+
+	repo, err := (&GitHubFetcher{BaseURL: srv.URL}).Fetch(context.Background(), "https://github.com/test-owner/test-repo", FetchOptions{})
+	if err != nil {
+		t.Fatalf("Fetch failed: %v", err)
+	}
+	if !strings.Contains(allWarningsText(repo), "quota") {
+		t.Fatalf("expected quota coverage warning:\n%s", allWarningsText(repo))
+	}
+	if repo.FetchedAt.IsZero() {
+		t.Error("partial repo FetchedAt is zero; downstream staleness reporting would break")
+	}
+}
+
+// TestStoreCachedFileAtomicAndPruned verifies cache entries are written
+// atomically (no temp-file debris after a successful store) and that
+// pruneStaleCache removes stray temp files left by an interrupted run.
+func TestStoreCachedFileAtomicAndPruned(t *testing.T) {
+	cacheDir := t.TempDir()
+	content := []byte("package main\n// full content\n")
+
+	if err := storeCachedFile(cacheDir, "o", "r", "sha1", "a.go", content); err != nil {
+		t.Fatalf("storeCachedFile failed: %v", err)
+	}
+	got, err := loadCachedFile(cacheDir, "o", "r", "sha1", "a.go")
+	if err != nil {
+		t.Fatalf("loadCachedFile failed: %v", err)
+	}
+	if string(got) != string(content) {
+		t.Errorf("cached content mismatch: got %q", got)
+	}
+
+	// Simulate debris from an interrupted run inside the kept commit dir.
+	stray := filepath.Join(cacheDir, "github", cacheEncode("o"), cacheEncode("r"), cacheEncode("sha1"), ".tmp-stray")
+	if err := os.WriteFile(stray, []byte("partial"), 0o600); err != nil {
+		t.Fatalf("seeding stray tmp file: %v", err)
+	}
+	pruneStaleCache(cacheDir, "o", "r", "sha1")
+
+	if _, err := os.Stat(stray); !os.IsNotExist(err) {
+		t.Errorf("stray temp file survived pruneStaleCache (stat err: %v)", err)
+	}
+	// The kept entry must survive pruning.
+	if _, err := loadCachedFile(cacheDir, "o", "r", "sha1", "a.go"); err != nil {
+		t.Errorf("kept cache entry was removed by prune: %v", err)
 	}
 }

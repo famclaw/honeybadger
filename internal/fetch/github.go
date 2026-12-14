@@ -63,11 +63,12 @@ func (g *GitHubFetcher) Fetch(ctx context.Context, url string, opts FetchOptions
 			// Honest partial state: nothing could be fetched, but the scan
 			// reports coverage-incomplete instead of burning more requests.
 			return &Repo{
-				URL:      url,
-				Owner:    owner,
-				Name:     repoName,
-				Platform: "github",
-				Files:    make(map[string][]byte),
+				URL:       url,
+				Owner:     owner,
+				Name:      repoName,
+				Platform:  "github",
+				Files:     make(map[string][]byte),
+				FetchedAt: time.Now(),
 				CoverageWarnings: []CoverageWarning{{
 					Type:     "coverage-incomplete",
 					Severity: "HIGH",
