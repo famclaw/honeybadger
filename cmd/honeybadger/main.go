@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
@@ -208,6 +209,19 @@ func run(cfg runConfig) (int, error) {
 		return 1, fmt.Errorf("loading rules: %w", err)
 	}
 
+	// Rule provenance: one identity line per loaded rule covering every
+	// field that affects detection behavior (including the pattern regexes
+	// themselves). Two rule sets with materially different detection cannot
+	// claim the same digest.
+	rulesDigest := store.RulesDigest(ruleIdentities(rs))
+
+	// Determine if we should trust target ignore rules based on either:
+	// 1. Explicit --trust-target-ignore flag
+	// 2. HONEYBADGER_TRUST_TARGET_IGNORE=1 environment variable
+	// Resolved up front: it is part of the policy fingerprint the
+	// --installed-sha trust lookup matches against.
+	trustTargetIgnore := cfg.TrustTargetIgnore || os.Getenv("HONEYBADGER_TRUST_TARGET_IGNORE") == "1"
+
 	// 1. Parse paranoia level
 	paranoia, err := scan.ParseParanoia(cfg.Paranoia)
 	if err != nil {
@@ -291,19 +305,45 @@ func run(cfg runConfig) (int, error) {
 	// 13a. Update verification: --installed-sha
 	// --force bypasses this audit cache so the scan always runs
 	// ("force scan even if already audited").
+	// A caller-supplied digest alone must never authorize PASS: the
+	// shortcut fires only when the audit DB holds a complete PASS record
+	// for this exact source content under the same policy (paranoia +
+	// rules digest + trust decision). Without a trusted record the full
+	// scan runs — fail-closed.
 	if cfg.InstalledSHA != "" && !cfg.Force {
 		archiveHash := engine.ComputeRepoHash(repo)
-		if archiveHash == cfg.InstalledSHA {
-			if err := emitter.Emit(engine.ResultEarlyEvent{
-				Type:      "result",
-				Verdict:   "PASS",
-				Reasoning: "Installed SHA matches fetched repository content",
-			}); err != nil {
-				return 1, fmt.Errorf("writing output: %w", err)
+		if archiveHash == cfg.InstalledSHA && cfg.DBPath != "" {
+			trusted, terr := store.FindTrustedPass(cfg.DBPath, store.TrustQuery{
+				SourceDigest:      archiveHash,
+				EffectiveParanoia: effectiveParanoia,
+				RulesDigest:       rulesDigest,
+				PolicyTrusted:     trustTargetIgnore,
+			})
+			if terr != nil {
+				fmt.Fprintf(os.Stderr, "warning: audit trust lookup failed: %v; running full scan\n", terr)
 			}
-			return 0, nil
+			if trusted != nil {
+				if err := emitter.Emit(engine.ResultEarlyEvent{
+					Type:      "result",
+					Verdict:   "PASS",
+					Reasoning: fmt.Sprintf("Installed SHA matches fetched repository content; trusted prior PASS record (scanned %s) found in audit DB", trusted.ScannedAt),
+				}); err != nil {
+					return 1, fmt.Errorf("writing output: %w", err)
+				}
+				// A requested audit DB still receives a durable receipt for
+				// this invocation, so a reused PASS never leaves automation
+				// without a record.
+				receipt := store.NewReuseReceipt(archiveHash, rulesDigest, effectiveParanoia, trustTargetIgnore, trusted.ScannedAt, time.Now().UTC().Format(time.RFC3339))
+				if err := store.WriteAudit(cfg.DBPath, receipt); err != nil {
+					fmt.Fprintf(os.Stderr, "warning: audit write failed: %v\n", err)
+					return 1, nil
+				}
+				return 0, nil
+			}
+			// No trusted complete PASS record for this source+policy:
+			// fall through and run the full scan.
 		}
-		// SHA differs, proceed with full scan
+		// SHA differs (or no audit DB to verify against), proceed with full scan
 	}
 
 	// 7. Run scanners
@@ -372,11 +412,6 @@ func run(cfg runConfig) (int, error) {
 	// not silently skipped when it was not captured in repo.Files.
 	targetIgnoreContent := resolveTargetIgnoreContent(repo)
 
-	// Determine if we should trust target ignore rules based on either:
-	// 1. Explicit --trust-target-ignore flag
-	// 2. HONEYBADGER_TRUST_TARGET_IGNORE=1 environment variable
-	trustTargetIgnore := cfg.TrustTargetIgnore || os.Getenv("HONEYBADGER_TRUST_TARGET_IGNORE") == "1"
-
 	// Load policy with either content from repo or fall back to filesystem.
 	// Only the operator-supplied --ignore-file can make this fatal; a malformed
 	// target .honeybadgerignore is untrusted by default and degrades to the
@@ -434,7 +469,9 @@ func run(cfg runConfig) (int, error) {
 	// 9. LLM verdict
 	var llmVerdict *report.LLMVerdict
 	llmUsed := false
-	if scan.AtLeast(paranoia, scan.ParanoiaFamily) && cfg.LLMEndpoint != "" && !cfg.Offline {
+	llmRequested := scan.AtLeast(paranoia, scan.ParanoiaFamily) && cfg.LLMEndpoint != "" && !cfg.Offline
+	llmFailure := ""
+	if llmRequested {
 		if err := emitter.Emit(engine.NewProgressEvent("llm", "Asking LLM for verdict...")); err != nil {
 			fmt.Fprintf(os.Stderr, "warning: failed to write progress: %v\n", err)
 		}
@@ -454,18 +491,34 @@ func run(cfg runConfig) (int, error) {
 			if llmCtx.Err() == context.DeadlineExceeded {
 				msg = fmt.Sprintf("LLM timed out after %v — using static findings only", cfg.LLMTimeout)
 			}
+			llmFailure = msg
 			if err := emitter.Emit(engine.NewProgressEvent("llm", msg)); err != nil {
 				fmt.Fprintf(os.Stderr, "warning: failed to write progress: %v\n", err)
 			}
 		} else if v != nil {
 			llmVerdict = v
 			llmUsed = true
+		} else {
+			llmFailure = "LLM returned no verdict — using static findings only"
+			if err := emitter.Emit(engine.NewProgressEvent("llm", llmFailure)); err != nil {
+				fmt.Fprintf(os.Stderr, "warning: failed to write progress: %v\n", err)
+			}
 		}
 	}
 
 	// 10. Compute final verdict
 	scannerNames := engine.BuildScannerNames(scanOpts)
 	checkResults := engine.NewCheckResultsFromErrors(scannerNames, runtimeErrors)
+	// A requested LLM analysis must appear in the check status: completed
+	// (PASS) or degraded (FAIL). Silent absence let static findings earn a
+	// PASS even when the configured analysis never ran.
+	if llmRequested {
+		if llmFailure != "" {
+			checkResults.RecordCheck("llm", "FAIL", llmFailure)
+		} else {
+			checkResults.RecordCheck("llm", "PASS", "")
+		}
+	}
 	verdict, reasoning, keyFinding := engine.ComputeVerdictWithCheckStatus(allFindings, paranoia, llmVerdict, checkResults)
 
 	// sourceDigest is the SHA256 of the fetched repository content — the
@@ -555,11 +608,7 @@ func run(cfg runConfig) (int, error) {
 		for _, s := range outcome.Suppressed {
 			suppressedRules = append(suppressedRules, s.MatchedBy.RuleID)
 		}
-		// Rule identities: one "id|severity|patterns" line per loaded rule.
-		ruleIDs := make([]string, 0, len(rs.All()))
-		for _, r := range rs.All() {
-			ruleIDs = append(ruleIDs, fmt.Sprintf("%s|%s|%d", r.ID, r.Severity, len(r.Patterns)))
-		}
+		// Rule identities are resolved once, up front (see rulesDigest above).
 		record := store.NewAuditRecord(
 			verdict, reasoning, keyFinding,
 			findingCounts,
@@ -569,7 +618,7 @@ func run(cfg runConfig) (int, error) {
 			time.Now().UTC().Format(time.RFC3339),
 			time.Since(start).Milliseconds(),
 			sourceDigest,
-			store.RulesDigest(ruleIDs),
+			rulesDigest,
 			cfg.RulesDir,
 			trustTargetIgnore,
 			suppressedCount,
@@ -579,6 +628,12 @@ func run(cfg runConfig) (int, error) {
 		)
 		if err := store.WriteAudit(cfg.DBPath, record); err != nil {
 			fmt.Fprintf(os.Stderr, "warning: audit write failed: %v\n", err)
+			// A requested audit persistence failure fails the gate: a scan
+			// that cannot leave a durable receipt must not exit 0.
+			if code := engine.ExitCodeForVerdict(verdict); code != 0 {
+				return code, nil
+			}
+			return 1, nil
 		}
 	}
 
@@ -598,6 +653,63 @@ func checksToRecord(checkResults engine.CheckResults) map[string]string {
 		} else {
 			out[c.Name] = "ok"
 		}
+	}
+	return out
+}
+
+// patternIdentity is the detection-relevant projection of a rule pattern.
+type patternIdentity struct {
+	Regex       string `json:"regex"`
+	Description string `json:"description,omitempty"`
+}
+
+// ruleIdentity is the canonical, detection-relevant projection of a loaded
+// rule, encoded as compact JSON for the audit rules digest. Covering every
+// detection-affecting field (including the pattern regexes themselves) keeps
+// the digest honest: two rule sets that detect materially different content
+// cannot claim the same digest.
+type ruleIdentity struct {
+	ID          string            `json:"id"`
+	Kind        string            `json:"kind,omitempty"`
+	Scanner     string            `json:"scanner,omitempty"`
+	Category    string            `json:"category,omitempty"`
+	Severity    string            `json:"severity"`
+	Signal      string            `json:"signal,omitempty"`
+	Patterns    []patternIdentity `json:"patterns,omitempty"`
+	Packages    []string          `json:"packages,omitempty"`
+	Message     string            `json:"message,omitempty"`
+	MoreInfoURL string            `json:"more_info_url,omitempty"`
+	References  []string          `json:"references,omitempty"`
+}
+
+// ruleIdentities projects a loaded RuleSet onto one compact JSON identity
+// line per rule, in rule order (store.RulesDigest sorts them).
+func ruleIdentities(rs *rules.RuleSet) []string {
+	all := rs.All()
+	out := make([]string, 0, len(all))
+	for _, r := range all {
+		id := ruleIdentity{
+			ID:          r.ID,
+			Kind:        r.Kind,
+			Scanner:     r.Scanner,
+			Category:    r.Category,
+			Severity:    r.Severity,
+			Signal:      r.Signal,
+			Packages:    r.Packages,
+			Message:     r.Message,
+			MoreInfoURL: r.MoreInfoURL,
+			References:  r.References,
+		}
+		for _, p := range r.Patterns {
+			id.Patterns = append(id.Patterns, patternIdentity{Regex: p.Regex, Description: p.Description})
+		}
+		b, err := json.Marshal(id)
+		if err != nil {
+			// Plain string/slice fields cannot fail to marshal; fall back to
+			// a content-free identity so the digest still varies per rule set.
+			b = []byte(fmt.Sprintf("%q", r.ID))
+		}
+		out = append(out, string(b))
 	}
 	return out
 }

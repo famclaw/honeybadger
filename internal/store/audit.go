@@ -1,6 +1,8 @@
 package store
 
 import (
+	"bufio"
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -22,8 +24,11 @@ type Provenance struct {
 	// (engine.ComputeRepoHash), identical to the value --installed-sha
 	// compares against.
 	SourceDigest string `json:"source_digest"`
-	// RulesDigest is the SHA256 of the loaded rule set, one line per rule
-	// (id + severity + pattern count), sorted by rule ID.
+	// RulesDigest is the SHA256 of the loaded rule set: one canonical
+	// identity line per rule covering every field that affects detection
+	// behavior (id, kind, scanner, category, severity, signal, the pattern
+	// regexes themselves, packages, message), sorted and hashed. Two rule
+	// sets with materially different detection cannot share a digest.
 	RulesDigest string `json:"rules_digest"`
 	// RulesDir is the user rule directory that was merged over the
 	// embedded rules; empty when only embedded rules were in effect.
@@ -79,6 +84,11 @@ type AuditRecord struct {
 	Sandbox           string         `json:"sandbox"`
 	ScannedAt         string         `json:"scanned_at"`
 	DurationMS        int64          `json:"duration_ms"`
+	// AuditReused marks a record written by the --installed-sha shortcut:
+	// the scan did not run because a complete PASS record for the same
+	// source content and policy already existed in this audit file. The
+	// field is additive (omitempty); full-scan records never carry it.
+	AuditReused bool `json:"audit_reused,omitempty"`
 	// Provenance is the additive provenance block (see Provenance).
 	Provenance Provenance `json:"provenance"`
 }
@@ -149,16 +159,111 @@ func cveMaxSev(s string) string {
 }
 
 // RulesDigest computes the provenance rules digest from a rule set: one
-// "id|severity|patterns" line per rule, sorted by rule ID, SHA256-hashed.
-// The identities slice is built by the caller from the loaded RuleSet
-// (store must not depend on the rules package), so the digest stays a pure
-// function of the rules that were in effect.
+// identity line per rule, sorted and SHA256-hashed. The identity lines are
+// built by the caller from the loaded RuleSet (store must not depend on the
+// rules package); they must cover every field that affects detection
+// behavior — including the pattern regexes themselves — so two rule sets
+// with materially different detection cannot claim the same digest.
 func RulesDigest(identities []string) string {
 	sorted := make([]string, len(identities))
 	copy(sorted, identities)
 	sort.Strings(sorted)
 	sum := sha256.Sum256([]byte(strings.Join(sorted, "\n")))
 	return hex.EncodeToString(sum[:])
+}
+
+// TrustQuery identifies the source content and policy whose previously
+// recorded PASS may be reused by the --installed-sha shortcut.
+type TrustQuery struct {
+	// SourceDigest is the content digest of the fetched repository
+	// (engine.ComputeRepoHash).
+	SourceDigest string
+	// EffectiveParanoia is the paranoia level in effect.
+	EffectiveParanoia string
+	// RulesDigest is the digest of the loaded rule set.
+	RulesDigest string
+	// PolicyTrusted records whether the target-authored .honeybadgerignore
+	// was trusted for the prior scan.
+	PolicyTrusted bool
+}
+
+// FindTrustedPass reports the audit record that authorizes reusing a prior
+// PASS for sourceDigest under the queried policy, or nil when no such record
+// exists. A record anchors trust only when it is a complete PASS for the
+// exact same source content and policy: verdict PASS, matching provenance
+// digests and trust decision, and no failed check. A missing or
+// unreadable audit file yields (nil, nil)/(nil, err) — never trust — so the
+// caller falls through to a full scan. Malformed lines are skipped: they
+// cannot anchor trust.
+func FindTrustedPass(path string, q TrustQuery) (*AuditRecord, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("opening audit file: %w", err)
+	}
+	defer f.Close()
+
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	for sc.Scan() {
+		line := bytes.TrimSpace(sc.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		rec := &AuditRecord{}
+		if err := json.Unmarshal(line, rec); err != nil {
+			// Malformed lines cannot anchor trust; skipping them only ever
+			// reduces trust, never invents it.
+			continue
+		}
+		if rec.Verdict != "PASS" {
+			continue
+		}
+		if rec.Provenance.SourceDigest != q.SourceDigest ||
+			rec.Provenance.RulesDigest != q.RulesDigest ||
+			rec.Provenance.PolicyTrusted != q.PolicyTrusted ||
+			rec.EffectiveParanoia != q.EffectiveParanoia {
+			continue
+		}
+		failed := false
+		for _, status := range rec.Provenance.Checks {
+			if strings.HasPrefix(status, "error:") {
+				failed = true
+				break
+			}
+		}
+		if failed {
+			continue
+		}
+		return rec, nil
+	}
+	if err := sc.Err(); err != nil {
+		return nil, fmt.Errorf("reading audit file: %w", err)
+	}
+	return nil, nil
+}
+
+// NewReuseReceipt builds the audit record written when the --installed-sha
+// shortcut fires: a durable receipt proving this invocation was cleared by
+// a trusted prior PASS record for the same source and policy, instead of
+// leaving the requested audit file without a line for this run.
+func NewReuseReceipt(sourceDigest, rulesDigest, effectiveParanoia string, policyTrusted bool, priorScannedAt string, scannedAt string) *AuditRecord {
+	return &AuditRecord{
+		Type:              "result",
+		Verdict:           "PASS",
+		Reasoning:         fmt.Sprintf("Installed content matches a previously audited PASS (record scanned at %s) under the same policy", priorScannedAt),
+		ScannedAt:         scannedAt,
+		EffectiveParanoia: effectiveParanoia,
+		AuditReused:       true,
+		Provenance: Provenance{
+			SourceDigest:  sourceDigest,
+			RulesDigest:   rulesDigest,
+			PolicyTrusted: policyTrusted,
+			Checks:        map[string]string{"audit_reuse": "ok"},
+		},
+	}
 }
 
 // WriteAudit appends a JSON line to the audit file at path.

@@ -56,7 +56,7 @@ claude mcp list
 The `honeybadger_scan` MCP tool accepts:
 - `repo_url` (required)
 - `paranoia` (optional: minimal/family/strict/paranoid, default: family)
-- `installed_sha` (optional: SHA256 of installed version, for update checks)
+- `installed_sha` (optional: SHA256 of installed version, for update checks — in MCP-server mode a match never shortcuts the scan; a PASS is always earned by running the scanners)
 - `installed_tool_hash` (optional: SHA256 of tool defs, for rug-pull detection)
 - `path` (optional: subdirectory for monorepos)
 

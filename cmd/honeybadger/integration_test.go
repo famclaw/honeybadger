@@ -191,27 +191,28 @@ func TestCLI_ForceFlagRunsAnalysis(t *testing.T) {
 	}
 }
 
-// Regression companion: --force must also bypass the --installed-sha audit
-// cache so it truly "forces a scan even if already audited". This test proves
-// the cache is real (matching SHA without --force short-circuits to PASS) and
-// that --force defeats it (scan runs against a repo with a secret => FAIL).
+// Regression (finding #1): a caller-supplied --installed-sha digest alone
+// must never authorize PASS. Without a trusted complete PASS record in the
+// audit DB for the same source content and policy, the scan runs for real
+// (this repo contains a secret => non-PASS). --force likewise defeats any
+// reuse and forces the scan to run.
 func TestCLI_ForceFlagBYPASSSSHACache(t *testing.T) {
 	dir := testfixture.WriteToDir(t, testfixture.SecretsRepo())
 	installedSHA := engine.ComputeRepoHash(testfixture.SecretsRepo())
 
-	// Without --force, a matching installed SHA short-circuits to PASS (audit
-	// cache is real and performs hash-comparison work).
+	// Without --force and without an audit DB there is nothing to trust:
+	// the scan must run for real and must not report PASS.
 	cmd := exec.Command(testBinary, "scan", dir,
 		"--installed-sha", installedSHA,
 		"--paranoia", "family", "--format", "ndjson", "--offline")
 	out, _ := cmd.CombinedOutput()
 	result := findResultEvent(t, out)
-	if verdict, _ := result["verdict"].(string); verdict != "PASS" {
-		t.Errorf("matching --installed-sha without --force verdict = %q, want PASS "+
-			"(proves the audit cache hash matches)\n%s", verdict, out)
+	if verdict, _ := result["verdict"].(string); verdict == "PASS" {
+		t.Errorf("matching --installed-sha without a trusted audit record reported PASS; "+
+			"a caller-supplied digest alone must not authorize PASS\n%s", out)
 	}
 
-	// With --force the cache is bypassed: the scan must run and FAIL.
+	// With --force the scan runs even against an existing audit record.
 	cmdForced := exec.Command(testBinary, "scan", dir,
 		"--force", "--installed-sha", installedSHA,
 		"--paranoia", "family", "--format", "ndjson", "--offline")
@@ -219,8 +220,154 @@ func TestCLI_ForceFlagBYPASSSSHACache(t *testing.T) {
 	resultF := findResultEvent(t, outF)
 	if verdict, _ := resultF["verdict"].(string); verdict == "PASS" {
 		t.Errorf("--force with matching --installed-sha reported PASS; "+
-			"the audit cache should have been bypassed\n%s", outF)
+			"the audit reuse should have been bypassed\n%s", outF)
 	}
+}
+
+// Regression (finding #1): the --installed-sha shortcut fires only when the
+// audit DB holds a complete PASS record for the same source content under the
+// same policy. The first scan records that PASS; the second run (matching
+// digest, same policy) short-circuits via the record and leaves an
+// audit_reused receipt. Changing the policy (paranoia) invalidates the trust
+// and forces a full scan.
+func TestCLI_InstalledSHARequiresTrustedRecord(t *testing.T) {
+	dir := testfixture.WriteToDir(t, testfixture.CleanRepo())
+	dbPath := filepath.Join(t.TempDir(), "audit.jsonl")
+	installedSHA := engine.ComputeRepoHash(testfixture.CleanRepo())
+
+	// First scan: full scan of the clean repo records a trusted PASS.
+	cmd1 := exec.Command(testBinary, "scan", dir,
+		"--db", dbPath,
+		"--paranoia", "family", "--format", "ndjson", "--offline")
+	out1, _ := cmd1.CombinedOutput()
+	if verdict, _ := findResultEvent(t, out1)["verdict"].(string); verdict != "PASS" {
+		t.Fatalf("first scan verdict = %q, want PASS\n%s", verdict, out1)
+	}
+
+	// Second run: matching digest + same policy => trusted reuse, and the
+	// receipt is durably recorded.
+	cmd2 := exec.Command(testBinary, "scan", dir,
+		"--db", dbPath,
+		"--installed-sha", installedSHA,
+		"--paranoia", "family", "--format", "ndjson", "--offline")
+	out2, _ := cmd2.CombinedOutput()
+	result2 := findResultEvent(t, out2)
+	if verdict, _ := result2["verdict"].(string); verdict != "PASS" {
+		t.Fatalf("trusted-reuse verdict = %q, want PASS\n%s", verdict, out2)
+	}
+	if exit := cmd2.ProcessState.ExitCode(); exit != 0 {
+		t.Errorf("trusted-reuse exit = %d, want 0\n%s", exit, out2)
+	}
+	if reasoning, _ := result2["reasoning"].(string); !strings.Contains(reasoning, "trusted prior PASS record") {
+		t.Errorf("reuse reasoning does not cite the trusted record: %q\n%s", reasoning, out2)
+	}
+	receipt := readLastAuditRecord(t, dbPath)
+	if reused, _ := receipt["audit_reused"].(bool); !reused {
+		t.Errorf("audit DB has no audit_reused receipt after trusted reuse:\n%s", string(mustReadFile(t, dbPath)))
+	}
+
+	// Third run: policy change (strict) invalidates the recorded trust, so
+	// the shortcut must not fire and the scan runs for real.
+	cmd3 := exec.Command(testBinary, "scan", dir,
+		"--db", dbPath,
+		"--installed-sha", installedSHA,
+		"--paranoia", "strict", "--format", "ndjson", "--offline")
+	out3, _ := cmd3.CombinedOutput()
+	result3 := findResultEvent(t, out3)
+	if reasoning, _ := result3["reasoning"].(string); strings.Contains(reasoning, "trusted prior PASS record") {
+		t.Errorf("policy change reused a PASS recorded under a different policy: %q\n%s", reasoning, out3)
+	}
+}
+
+// Regression (finding #15): a requested audit write that fails must fail the
+// gate — a passing scan that cannot leave a durable receipt must not exit 0.
+func TestCLI_AuditWriteFailureFailsGate(t *testing.T) {
+	dir := testfixture.WriteToDir(t, testfixture.CleanRepo())
+	blocker := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(blocker, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(blocker, "audit.jsonl")
+
+	cmd := exec.Command(testBinary, "scan", dir,
+		"--db", dbPath,
+		"--paranoia", "family", "--format", "ndjson", "--offline")
+	out, _ := cmd.CombinedOutput()
+	result := findResultEvent(t, out)
+	if verdict, _ := result["verdict"].(string); verdict != "PASS" {
+		t.Fatalf("verdict = %q, want PASS (clean repo)\n%s", verdict, out)
+	}
+	if exit := cmd.ProcessState.ExitCode(); exit == 0 {
+		t.Errorf("audit write failure exited 0; expected non-zero\n%s", out)
+	}
+	if !strings.Contains(string(out), "audit write failed") {
+		t.Errorf("missing audit-write warning on stderr\n%s", out)
+	}
+}
+
+// Regression (finding #13): a requested LLM analysis that fails must be
+// tracked as a failed check, downgrading the verdict to INCOMPLETE (exit 4)
+// instead of letting static findings earn an unqualified PASS.
+func TestCLI_LLMFailureDowngradesVerdict(t *testing.T) {
+	dir := testfixture.WriteToDir(t, testfixture.CleanRepo())
+
+	// Port 1 refuses connections immediately, so the LLM call fails fast.
+	cmd := exec.Command(testBinary, "scan", dir,
+		"--paranoia", "family", "--format", "ndjson",
+		"--llm", "http://127.0.0.1:1", "--llm-timeout", "5s")
+	out, _ := cmd.CombinedOutput()
+
+	var llmProgress string
+	for _, line := range bytes.Split(out, []byte("\n")) {
+		var event map[string]any
+		if json.Unmarshal(line, &event) != nil {
+			continue
+		}
+		if event["type"] == "progress" && event["phase"] == "llm" {
+			llmProgress, _ = event["message"].(string)
+		}
+	}
+	if !strings.Contains(llmProgress, "LLM") {
+		t.Fatalf("no LLM failure progress event emitted\n%s", out)
+	}
+	result := findResultEvent(t, out)
+	if verdict, _ := result["verdict"].(string); verdict != "INCOMPLETE" {
+		t.Errorf("verdict = %q, want INCOMPLETE after LLM failure\n%s", verdict, out)
+	}
+	if exit := cmd.ProcessState.ExitCode(); exit != 4 {
+		t.Errorf("exit = %d, want 4 (INCOMPLETE)\n%s", exit, out)
+	}
+}
+
+func readLastAuditRecord(t *testing.T, path string) map[string]any {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("reading audit DB: %v", err)
+	}
+	var last map[string]any
+	for _, line := range bytes.Split(data, []byte("\n")) {
+		if len(bytes.TrimSpace(line)) == 0 {
+			continue
+		}
+		var rec map[string]any
+		if json.Unmarshal(line, &rec) == nil {
+			last = rec
+		}
+	}
+	if last == nil {
+		t.Fatalf("audit DB %s holds no decodable record", path)
+	}
+	return last
+}
+
+func mustReadFile(t *testing.T, path string) []byte {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return []byte(fmt.Sprintf("<unreadable: %v>", err))
+	}
+	return data
 }
 
 // HB-05: "attested" must be self-describing. A source scan cannot verify

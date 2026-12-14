@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -187,7 +188,22 @@ func DetectSandbox() (available bool, sandboxType, reason string) {
 	return false, "none", "No sandbox mechanism detected"
 }
 
-// ComputeRepoHash computes a SHA256 hash of all repo file contents in sorted order.
+// manifestVersion tags the digest format so future layout changes cannot
+// silently collide with digests computed under an earlier scheme.
+const manifestVersion = "honeybadger-repo-manifest-v1\n"
+
+// writeDelimited writes b as "<decimal length>:<bytes>" so adjacent writes
+// can never fuse into a different byte stream (e.g. path "ab"+content "c"
+// vs path "a"+content "bc").
+func writeDelimited(w io.Writer, b []byte) {
+	fmt.Fprintf(w, "%d:", len(b))
+	w.Write(b)
+}
+
+// ComputeRepoHash computes a SHA256 hash of all repo file contents in sorted
+// order. The hashed manifest is version-tagged and length-delimited: every
+// path and content is written as "<length>:<bytes>", so distinct repository
+// layouts cannot collapse to the same byte stream and claim the same digest.
 func ComputeRepoHash(repo *fetch.Repo) string {
 	paths := make([]string, 0, len(repo.Files))
 	for p := range repo.Files {
@@ -196,9 +212,10 @@ func ComputeRepoHash(repo *fetch.Repo) string {
 	sort.Strings(paths)
 
 	h := sha256.New()
+	h.Write([]byte(manifestVersion))
 	for _, p := range paths {
-		h.Write([]byte(p))
-		h.Write(repo.Files[p])
+		writeDelimited(h, []byte(p))
+		writeDelimited(h, repo.Files[p])
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }

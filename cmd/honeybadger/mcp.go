@@ -130,16 +130,12 @@ func runScan(ctx context.Context, repoURL, paranoiaStr, installedSHA, installedT
 	}
 
 	// 3. Update verification: installed SHA
-	if installedSHA != "" {
-		archiveHash := engine.ComputeRepoHash(repo)
-		if archiveHash == installedSHA {
-			return map[string]any{
-				"type":      "result",
-				"verdict":   "PASS",
-				"reasoning": "Installed SHA matches fetched repository content",
-			}, nil
-		}
-	}
+	// MCP-server mode has no audit database, so a digest match cannot be
+	// anchored to a trusted complete PASS record. The caller-supplied
+	// installedSHA is therefore not allowed to shortcut the scan here — a
+	// PASS must always be earned by running the scanners. (The CLI's
+	// --installed-sha shortcut is likewise restricted to verified audit
+	// records; see cmd/honeybadger/main.go.)
 
 	// 4. Run scanners
 	effectiveParanoia := string(paranoia)

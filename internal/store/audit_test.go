@@ -250,3 +250,200 @@ func splitLines(s string) []string {
 	}
 	return lines
 }
+
+// --- FindTrustedPass / NewReuseReceipt (--installed-sha trust, finding #1) ---
+
+func passRecordWith(t *testing.T, path, sourceDigest, rulesDigest, paranoia string, policyTrusted bool, checks map[string]string) *AuditRecord {
+	t.Helper()
+	rec := NewAuditRecord(
+		"PASS", "clean", "", map[string]int{},
+		0, "", false, "", false,
+		paranoia, paranoia, "offline", "none",
+		"2026-01-01T00:00:00Z", 42,
+		sourceDigest, rulesDigest, "", policyTrusted,
+		0, nil, nil, nil,
+		checks,
+	)
+	if err := WriteAudit(path, rec); err != nil {
+		t.Fatalf("WriteAudit: %v", err)
+	}
+	return rec
+}
+
+func TestFindTrustedPass(t *testing.T) {
+	const (
+		srcDigest = "src-digest"
+		rulesDig  = "rules-digest"
+		paranoia  = "family"
+	)
+
+	tests := []struct {
+		name    string
+		seed    func(t *testing.T, path string)
+		query   TrustQuery
+		wantHit bool
+	}{
+		{
+			name:    "missing file yields no trust, no error",
+			seed:    func(t *testing.T, path string) {},
+			query:   TrustQuery{SourceDigest: srcDigest, RulesDigest: rulesDig, EffectiveParanoia: paranoia},
+			wantHit: false,
+		},
+		{
+			name: "matching complete PASS record anchors trust",
+			seed: func(t *testing.T, path string) {
+				passRecordWith(t, path, srcDigest, rulesDig, paranoia, false, map[string]string{"secrets": "ok"})
+			},
+			query:   TrustQuery{SourceDigest: srcDigest, RulesDigest: rulesDig, EffectiveParanoia: paranoia},
+			wantHit: true,
+		},
+		{
+			name: "FAIL record never anchors trust",
+			seed: func(t *testing.T, path string) {
+				passRecordWith(t, path, srcDigest, rulesDig, paranoia, false, nil)
+				failed := NewAuditRecord(
+					"FAIL", "secret found", "", nil,
+					0, "", false, "", false,
+					paranoia, paranoia, "offline", "none",
+					"2026-01-01T00:00:00Z", 42,
+					srcDigest, rulesDig, "", false,
+					0, nil, nil, nil,
+					map[string]string{"secrets": "ok"},
+				)
+				if err := WriteAudit(path, failed); err != nil {
+					t.Fatalf("WriteAudit: %v", err)
+				}
+			},
+			query:   TrustQuery{SourceDigest: srcDigest, RulesDigest: rulesDig, EffectiveParanoia: paranoia},
+			wantHit: true, // the earlier PASS record still anchors trust
+		},
+		{
+			name: "different source digest does not anchor",
+			seed: func(t *testing.T, path string) {
+				passRecordWith(t, path, "other-digest", rulesDig, paranoia, false, nil)
+			},
+			query:   TrustQuery{SourceDigest: srcDigest, RulesDigest: rulesDig, EffectiveParanoia: paranoia},
+			wantHit: false,
+		},
+		{
+			name: "different rules digest does not anchor",
+			seed: func(t *testing.T, path string) {
+				passRecordWith(t, path, srcDigest, "other-rules", paranoia, false, nil)
+			},
+			query:   TrustQuery{SourceDigest: srcDigest, RulesDigest: rulesDig, EffectiveParanoia: paranoia},
+			wantHit: false,
+		},
+		{
+			name: "different paranoia does not anchor",
+			seed: func(t *testing.T, path string) {
+				passRecordWith(t, path, srcDigest, rulesDig, "strict", false, nil)
+			},
+			query:   TrustQuery{SourceDigest: srcDigest, RulesDigest: rulesDig, EffectiveParanoia: paranoia},
+			wantHit: false,
+		},
+		{
+			name: "different trust decision does not anchor",
+			seed: func(t *testing.T, path string) {
+				passRecordWith(t, path, srcDigest, rulesDig, paranoia, true, nil)
+			},
+			query:   TrustQuery{SourceDigest: srcDigest, RulesDigest: rulesDig, EffectiveParanoia: paranoia},
+			wantHit: false,
+		},
+		{
+			name: "PASS record with a failed check does not anchor",
+			seed: func(t *testing.T, path string) {
+				passRecordWith(t, path, srcDigest, rulesDig, paranoia, false, map[string]string{"cve": "error: osv unreachable"})
+			},
+			query:   TrustQuery{SourceDigest: srcDigest, RulesDigest: rulesDig, EffectiveParanoia: paranoia},
+			wantHit: false,
+		},
+		{
+			name: "malformed lines are skipped without inventing trust",
+			seed: func(t *testing.T, path string) {
+				if err := writeFileLines(path, "{not json,,,", `{"type":"result"`); err != nil {
+					t.Fatal(err)
+				}
+				passRecordWith(t, path, srcDigest, rulesDig, paranoia, false, nil)
+			},
+			query:   TrustQuery{SourceDigest: srcDigest, RulesDigest: rulesDig, EffectiveParanoia: paranoia},
+			wantHit: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "audit.jsonl")
+			tt.seed(t, path)
+			rec, err := FindTrustedPass(path, tt.query)
+			if err != nil {
+				t.Fatalf("FindTrustedPass: %v", err)
+			}
+			if tt.wantHit && rec == nil {
+				t.Fatal("FindTrustedPass = nil, want a trusted PASS record")
+			}
+			if !tt.wantHit && rec != nil {
+				t.Fatalf("FindTrustedPass anchored trust on %+v, want none", rec)
+			}
+		})
+	}
+}
+
+func TestFindTrustedPass_UnreadableFileErrors(t *testing.T) {
+	// A path whose parent is a regular file cannot be opened (ENOTDIR).
+	dir := t.TempDir()
+	blocker := filepath.Join(dir, "not-a-dir")
+	if err := os.WriteFile(blocker, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rec, err := FindTrustedPass(filepath.Join(blocker, "audit.jsonl"), TrustQuery{})
+	if err == nil {
+		t.Fatal("FindTrustedPass on unreadable path returned no error")
+	}
+	if rec != nil {
+		t.Errorf("FindTrustedPass returned a record despite error: %+v", rec)
+	}
+}
+
+func writeFileLines(path string, lines ...string) error {
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	for _, l := range lines {
+		if _, err := f.WriteString(l + "\n"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func TestNewReuseReceipt(t *testing.T) {
+	rec := NewReuseReceipt("src", "rules", "family", false, "2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z")
+	if !rec.AuditReused {
+		t.Error("reuse receipt not marked AuditReused")
+	}
+	if rec.Verdict != "PASS" {
+		t.Errorf("reuse receipt verdict = %q, want PASS", rec.Verdict)
+	}
+	if rec.Provenance.SourceDigest != "src" || rec.Provenance.RulesDigest != "rules" || rec.EffectiveParanoia != "family" {
+		t.Errorf("reuse receipt provenance mismatch: %+v", rec.Provenance)
+	}
+	if !strings.Contains(rec.Reasoning, "2026-01-01T00:00:00Z") {
+		t.Errorf("reuse receipt reasoning does not cite prior record: %q", rec.Reasoning)
+	}
+
+	// The receipt must round-trip through WriteAudit and still anchor trust
+	// for the same policy (a reuse is a complete PASS record too).
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	if err := WriteAudit(path, rec); err != nil {
+		t.Fatalf("WriteAudit: %v", err)
+	}
+	got, err := FindTrustedPass(path, TrustQuery{SourceDigest: "src", RulesDigest: "rules", EffectiveParanoia: "family"})
+	if err != nil {
+		t.Fatalf("FindTrustedPass: %v", err)
+	}
+	if got == nil || !got.AuditReused {
+		t.Fatalf("receipt not readable as trusted record: %+v", got)
+	}
+}

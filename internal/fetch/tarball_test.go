@@ -1,0 +1,276 @@
+package fetch
+
+import (
+	"archive/zip"
+	"bytes"
+	"context"
+	"encoding/binary"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestCommonRoot(t *testing.T) {
+	tests := []struct {
+		name  string
+		names []string
+		want  string
+	}{
+		{"empty", nil, ""},
+		{"single file at root", []string{"main.go"}, ""},
+		{"single root stripped", []string{"dir/a.txt", "dir/sub/b.txt"}, "dir/"},
+		{"multi root kept", []string{"a/one.txt", "b/two.txt"}, ""},
+		{"mixed depth kept", []string{"dir/a.txt", "other.txt"}, ""},
+		{"dotdot root not stripped", []string{"../a.txt", "../b.txt"}, ""},
+		{"dot root not stripped", []string{"./a.txt", "./b.txt"}, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := commonRoot(tt.names); got != tt.want {
+				t.Errorf("commonRoot(%q) = %q, want %q", tt.names, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestIndexArchiveEntries_CommonRootStripped(t *testing.T) {
+	entries := []archiveEntry{
+		{name: "repo-main/README.md", content: []byte("hello")},
+		{name: "repo-main/src/app.go", content: []byte("package app")},
+	}
+	files, err := indexArchiveEntries(entries, "")
+	if err != nil {
+		t.Fatalf("indexArchiveEntries: %v", err)
+	}
+	if _, ok := files["README.md"]; !ok {
+		t.Errorf("common root not stripped; keys = %v", keysOf(files))
+	}
+	if _, ok := files["src/app.go"]; !ok {
+		t.Errorf("nested path not stripped; keys = %v", keysOf(files))
+	}
+}
+
+func TestIndexArchiveEntries_MultiRootNoCollapse(t *testing.T) {
+	// Distinct top-level directories must stay distinct: stripping only a
+	// per-entry first component would collapse both onto "f.txt".
+	entries := []archiveEntry{
+		{name: "alpha/f.txt", content: []byte("alpha content")},
+		{name: "beta/f.txt", content: []byte("beta content")},
+	}
+	files, err := indexArchiveEntries(entries, "")
+	if err != nil {
+		t.Fatalf("indexArchiveEntries: %v", err)
+	}
+	if len(files) != 2 {
+		t.Fatalf("multi-root entries collapsed; got %d files: %v", len(files), keysOf(files))
+	}
+	if string(files["alpha/f.txt"]) != "alpha content" || string(files["beta/f.txt"]) != "beta content" {
+		t.Errorf("multi-root content mismatch: %q / %q", files["alpha/f.txt"], files["beta/f.txt"])
+	}
+}
+
+func TestIndexArchiveEntries_CollisionDifferentContentRejected(t *testing.T) {
+	entries := []archiveEntry{
+		{name: "same/f.txt", content: []byte("first")},
+		{name: "same/f.txt", content: []byte("second")},
+	}
+	if _, err := indexArchiveEntries(entries, ""); err == nil {
+		t.Fatal("collision with different content was accepted; want hard error")
+	}
+}
+
+func TestIndexArchiveEntries_IdenticalDuplicateDeduplicated(t *testing.T) {
+	entries := []archiveEntry{
+		{name: "same/f.txt", content: []byte("identical")},
+		{name: "same/f.txt", content: []byte("identical")},
+	}
+	files, err := indexArchiveEntries(entries, "")
+	if err != nil {
+		t.Fatalf("identical duplicates must deduplicate, got error: %v", err)
+	}
+	if len(files) != 1 {
+		t.Errorf("want 1 deduplicated file, got %d: %v", len(files), keysOf(files))
+	}
+}
+
+func TestIndexArchiveEntries_SubPathFilter(t *testing.T) {
+	entries := []archiveEntry{
+		{name: "repo-main/sub/a.txt", content: []byte("in")},
+		{name: "repo-main/other/b.txt", content: []byte("out")},
+	}
+	files, err := indexArchiveEntries(entries, "sub/")
+	if err != nil {
+		t.Fatalf("indexArchiveEntries: %v", err)
+	}
+	if _, ok := files["sub/a.txt"]; !ok {
+		t.Errorf("subPath entry missing; keys = %v", keysOf(files))
+	}
+	if _, ok := files["sub/other/b.txt"]; ok || len(files) != 1 {
+		t.Errorf("subPath filter leaked entries: %v", keysOf(files))
+	}
+}
+
+func TestIndexArchiveEntries_DotPrefixedNormalized(t *testing.T) {
+	entries := []archiveEntry{
+		{name: "./dir/a.txt", content: []byte("a")},
+		{name: "./dir/b.txt", content: []byte("b")},
+	}
+	files, err := indexArchiveEntries(entries, "")
+	if err != nil {
+		t.Fatalf("indexArchiveEntries: %v", err)
+	}
+	// "./" is normalized away, then the verified common root "dir/" is
+	// stripped exactly as for a non-prefixed single-root archive.
+	if _, ok := files["a.txt"]; !ok {
+		t.Errorf("./ prefix not normalized; keys = %v", keysOf(files))
+	}
+}
+
+func TestLocalFetcher_UnreadableFileYieldsCoverageWarning(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "readable.txt"), []byte("fine"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// A broken symlink is unreadable for any user, root included.
+	if err := os.Symlink(filepath.Join(dir, "does-not-exist"), filepath.Join(dir, "broken-link.txt")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+
+	repo, err := (&LocalFetcher{}).Fetch(context.Background(), dir, FetchOptions{})
+	if err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+	if _, ok := repo.Files["readable.txt"]; !ok {
+		t.Errorf("readable file missing; keys = %v", keysOf(repo.Files))
+	}
+	var found bool
+	for _, w := range repo.CoverageWarnings {
+		if w.Type == "coverage-incomplete" && filepath.Base(w.File) == "broken-link.txt" {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("no coverage-incomplete warning for unreadable file; warnings = %+v", repo.CoverageWarnings)
+	}
+}
+
+func TestLocalFetcher_CleanDirectoryNoWarnings(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("fine"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	repo, err := (&LocalFetcher{}).Fetch(context.Background(), dir, FetchOptions{})
+	if err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+	if len(repo.CoverageWarnings) != 0 {
+		t.Errorf("clean directory produced warnings: %+v", repo.CoverageWarnings)
+	}
+}
+
+// buildStoredZip returns a zip archive holding one stored (uncompressed)
+// entry named name.
+func buildStoredZip(t *testing.T, name, content string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	w, err := zw.CreateHeader(&zip.FileHeader{Name: name, Method: zip.Store})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write([]byte(content)); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+// patchZipMethodToUnsupported rewrites the compression method of every entry
+// to 99 (an algorithm archive/zip does not support) in both the central
+// directory and the local file headers, so f.Open() fails with
+// zip.ErrAlgorithm — the "entry cannot be opened" path.
+func patchZipMethodToUnsupported(t *testing.T, data []byte) []byte {
+	t.Helper()
+	out := append([]byte(nil), data...)
+	const eocdSig = "PK\x05\x06"
+	i := bytes.LastIndex(out, []byte(eocdSig))
+	if i < 0 || i+22 > len(out) {
+		t.Fatal("no EOCD found in test zip")
+	}
+	const cdSig = "PK\x01\x02"
+	for j := 0; j+46 <= len(out); {
+		k := bytes.Index(out[j:], []byte(cdSig))
+		if k < 0 {
+			break
+		}
+		e := j + k
+		nameLen := int(binary.LittleEndian.Uint16(out[e+28 : e+30]))
+		extraLen := int(binary.LittleEndian.Uint16(out[e+30 : e+32]))
+		commentLen := int(binary.LittleEndian.Uint16(out[e+32 : e+34]))
+		localOff := int(binary.LittleEndian.Uint32(out[e+42 : e+46]))
+		// Central directory: method at +10; local header: method at +8.
+		binary.LittleEndian.PutUint16(out[e+10:e+12], 99)
+		if localOff+10 <= len(out) {
+			binary.LittleEndian.PutUint16(out[localOff+8:localOff+10], 99)
+		}
+		j = e + 46 + nameLen + extraLen + commentLen
+	}
+	return out
+}
+
+func TestExtractZip_UnopenableEntryYieldsCoverageWarning(t *testing.T) {
+	raw := patchZipMethodToUnsupported(t, buildStoredZip(t, "secret-keys.txt", "AKIA-ish content"))
+
+	files, warnings, err := extractZip(raw, "")
+	if err != nil {
+		t.Fatalf("extractZip: %v", err)
+	}
+	if len(files) != 0 {
+		t.Errorf("unopenable entry produced content: %v", keysOf(files))
+	}
+	var found bool
+	for _, w := range warnings {
+		if w.Type == "coverage-incomplete" && w.File == "secret-keys.txt" {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("no coverage-incomplete warning for unopenable zip entry; warnings = %+v", warnings)
+	}
+}
+
+func TestExtractZip_HealthyArchiveNoWarnings(t *testing.T) {
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	w, err := zw.CreateHeader(&zip.FileHeader{Name: "readme.txt", Method: zip.Store})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write([]byte("hello")); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	files, warnings, err := extractZip(buf.Bytes(), "")
+	if err != nil {
+		t.Fatalf("extractZip: %v", err)
+	}
+	if len(warnings) != 0 {
+		t.Errorf("healthy zip produced warnings: %+v", warnings)
+	}
+	if string(files["readme.txt"]) != "hello" {
+		t.Errorf("file content mismatch: %q", files["readme.txt"])
+	}
+}
+
+func keysOf(m map[string][]byte) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	return out
+}
