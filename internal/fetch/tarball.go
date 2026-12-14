@@ -201,18 +201,23 @@ func (l *LocalFetcher) Fetch(ctx context.Context, path string, opts FetchOptions
 			})
 		}
 
-		// Check first 512 bytes for null bytes (binary detection)
+		// Check first 512 bytes for null bytes (binary detection).
+		// The header read re-opens the file below, so close eagerly
+		// rather than deferring: a descriptor held across the
+		// re-read would be one more fd than the walk needs.
 		f, err := os.Open(fpath)
 		if err != nil {
 			unreadable(err)
 			return nil
 		}
-		defer f.Close()
-
 		header := make([]byte, 512)
-		n, err := f.Read(header)
-		if err != nil && err != io.EOF {
-			unreadable(err)
+		n, readErr := f.Read(header)
+		// The full content is re-read below, so a close failure here
+		// does not affect scan coverage; closing eagerly keeps the
+		// walk from holding a descriptor per file.
+		_ = f.Close()
+		if readErr != nil && readErr != io.EOF {
+			unreadable(readErr)
 			return nil
 		}
 		if containsNullByte(header[:n]) {
