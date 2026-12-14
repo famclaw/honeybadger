@@ -281,6 +281,9 @@ func TestCLI_InstalledSHARequiresTrustedRecord(t *testing.T) {
 
 // Regression (finding #15): a requested audit write that fails must fail the
 // gate — a passing scan that cannot leave a durable receipt must not exit 0.
+// Regression (review of 42b9f82): the durable receipt write must also precede
+// the result event, so a consumer gating on result events never sees an
+// unqualified PASS for a scan that left no record.
 func TestCLI_AuditWriteFailureFailsGate(t *testing.T) {
 	dir := testfixture.WriteToDir(t, testfixture.CleanRepo())
 	blocker := filepath.Join(t.TempDir(), "not-a-dir")
@@ -293,9 +296,17 @@ func TestCLI_AuditWriteFailureFailsGate(t *testing.T) {
 		"--db", dbPath,
 		"--paranoia", "family", "--format", "ndjson", "--offline")
 	out, _ := cmd.CombinedOutput()
-	result := findResultEvent(t, out)
-	if verdict, _ := result["verdict"].(string); verdict != "PASS" {
-		t.Fatalf("verdict = %q, want PASS (clean repo)\n%s", verdict, out)
+	// No result event may be emitted when the durable audit write failed:
+	// an unqualified PASS on the stream would outrank the non-zero exit for
+	// consumers that gate on parsed result events.
+	for _, line := range bytes.Split(out, []byte("\n")) {
+		if len(bytes.TrimSpace(line)) == 0 {
+			continue
+		}
+		var event map[string]any
+		if json.Unmarshal(line, &event) == nil && event["type"] == "result" {
+			t.Errorf("result event emitted despite audit write failure: %v\n%s", event, out)
+		}
 	}
 	if exit := cmd.ProcessState.ExitCode(); exit == 0 {
 		t.Errorf("audit write failure exited 0; expected non-zero\n%s", out)

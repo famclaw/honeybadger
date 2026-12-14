@@ -614,12 +614,62 @@ func run(cfg runConfig) (int, error) {
 		}
 	}
 
-	// 11. Emit final result
 	// Attested mirrors the attestation scanner's configured-workflow finding
 	// (att-gh-workflow-configured): true only when that finding is present in
 	// the emitted set, never a hardcoded value, so CLI and MCP report the same
 	// fact.
 	attested := attestationPresent(allFindings)
+
+	// Write audit if --db provided, BEFORE the result event is emitted:
+	// the invariant the --installed-sha reuse path enforces (a durable
+	// receipt must precede any unqualified PASS) applies to the full-scan
+	// path too — a consumer gating on parsed result events must never see
+	// a PASS for a scan that could not leave a record. The record mirrors
+	// the final result fields and appends a provenance block: source digest
+	// (same value --installed-sha compares against), rules/policy version,
+	// suppression decisions, and per-check completed/failed status.
+	if cfg.DBPath != "" {
+		suppressedRules := make([]string, 0, len(outcome.Suppressed))
+		for _, s := range outcome.Suppressed {
+			suppressedRules = append(suppressedRules, s.MatchedBy.RuleID)
+		}
+		// Rule identities are resolved once, up front (see rulesDigest above).
+		record := store.NewAuditRecord(
+			verdict, reasoning, keyFinding,
+			findingCounts,
+			cveCount, cveMaxSev,
+			attested, cfg.LLMModel, llmUsed,
+			string(paranoia), effectiveParanoia, tier, sandboxType,
+			time.Now().UTC().Format(time.RFC3339),
+			time.Since(start).Milliseconds(),
+			sourceDigest,
+			rulesDigest,
+			cfg.RulesDir,
+			operatorIgnoreDigest,
+			toolManifestDigest,
+			toolBaselineDigest,
+			toolHashDigest,
+			llmIdentityDigest,
+			trustTargetIgnore,
+			suppressedCount,
+			outcome.Applied, outcome.Ignored,
+			suppressedRules,
+			checksToRecord(checkResults),
+		)
+		if err := store.WriteAudit(cfg.DBPath, record); err != nil {
+			fmt.Fprintf(os.Stderr, "warning: audit write failed: %v\n", err)
+			// A requested audit persistence failure fails the gate: a scan
+			// that cannot leave a durable receipt must not exit 0 — and no
+			// result event is emitted, so a consumer gating on result
+			// events never sees an unqualified PASS for this scan.
+			if code := engine.ExitCodeForVerdict(verdict); code != 0 {
+				return code, nil
+			}
+			return 1, nil
+		}
+	}
+
+	// 11. Emit final result
 	result := engine.ResultEvent{
 		Type:              "result",
 		Verdict:           verdict,
@@ -653,49 +703,6 @@ func run(cfg runConfig) (int, error) {
 			SuppressedCount: suppressedCount,
 		}); err != nil {
 			return 1, fmt.Errorf("writing suppression summary: %w", err)
-		}
-	}
-
-	// Write audit if --db provided. The record mirrors the final result
-	// fields and appends a provenance block: source digest (same value
-	// --installed-sha compares against), rules/policy version, suppression
-	// decisions, and per-check completed/failed status.
-	if cfg.DBPath != "" {
-		suppressedRules := make([]string, 0, len(outcome.Suppressed))
-		for _, s := range outcome.Suppressed {
-			suppressedRules = append(suppressedRules, s.MatchedBy.RuleID)
-		}
-		// Rule identities are resolved once, up front (see rulesDigest above).
-		record := store.NewAuditRecord(
-			verdict, reasoning, keyFinding,
-			findingCounts,
-			cveCount, cveMaxSev,
-			attested, cfg.LLMModel, llmUsed,
-			string(paranoia), effectiveParanoia, tier, sandboxType,
-			time.Now().UTC().Format(time.RFC3339),
-			time.Since(start).Milliseconds(),
-			sourceDigest,
-			rulesDigest,
-			cfg.RulesDir,
-			operatorIgnoreDigest,
-			toolManifestDigest,
-			toolBaselineDigest,
-			toolHashDigest,
-			llmIdentityDigest,
-			trustTargetIgnore,
-			suppressedCount,
-			outcome.Applied, outcome.Ignored,
-			suppressedRules,
-			checksToRecord(checkResults),
-		)
-		if err := store.WriteAudit(cfg.DBPath, record); err != nil {
-			fmt.Fprintf(os.Stderr, "warning: audit write failed: %v\n", err)
-			// A requested audit persistence failure fails the gate: a scan
-			// that cannot leave a durable receipt must not exit 0.
-			if code := engine.ExitCodeForVerdict(verdict); code != 0 {
-				return code, nil
-			}
-			return 1, nil
 		}
 	}
 
