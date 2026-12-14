@@ -432,6 +432,16 @@ func run(cfg runConfig) (int, error) {
 	}
 
 	// 9. LLM verdict
+	// Detected secret spans, including spans of suppressed findings: their
+	// file contents still reach the LLM endpoint, so the spans must be
+	// stripped from prompt inputs and from model-derived output text.
+	secretSpans := scan.CollectSecretSpans(allFindings)
+	for _, s := range outcome.Suppressed {
+		if s.Finding.SecretValue != "" {
+			secretSpans = append(secretSpans, s.Finding.SecretValue)
+		}
+	}
+
 	var llmVerdict *report.LLMVerdict
 	llmUsed := false
 	if scan.AtLeast(paranoia, scan.ParanoiaFamily) && cfg.LLMEndpoint != "" && !cfg.Offline {
@@ -443,9 +453,10 @@ func run(cfg runConfig) (int, error) {
 		defer llmCancel()
 
 		llmOpts := report.LLMOptions{
-			Paranoia: string(paranoia),
-			Platform: runtime.GOOS,
-			Tier:     tier,
+			Paranoia:    string(paranoia),
+			Platform:    runtime.GOOS,
+			Tier:        tier,
+			RedactSpans: secretSpans,
 		}
 		prompt := report.AssembleLLMPrompt(repo, allFindings, llmOpts)
 		v, err := report.CallLLM(llmCtx, prompt, cfg.LLMEndpoint, cfg.LLMKey, cfg.LLMModel)
@@ -467,6 +478,14 @@ func run(cfg runConfig) (int, error) {
 	scannerNames := engine.BuildScannerNames(scanOpts)
 	checkResults := engine.NewCheckResultsFromErrors(scannerNames, runtimeErrors)
 	verdict, reasoning, keyFinding := engine.ComputeVerdictWithCheckStatus(allFindings, paranoia, llmVerdict, checkResults)
+
+	// Sanitize model-derived text: an escalating response that repeats a
+	// detected credential must not persist or emit it verbatim in the
+	// reasoning or key finding (including the -db JSONL audit record).
+	if llmVerdict != nil {
+		reasoning = scan.SanitizeSecrets(reasoning, secretSpans)
+		keyFinding = scan.SanitizeSecrets(keyFinding, secretSpans)
+	}
 
 	// sourceDigest is the SHA256 of the fetched repository content — the
 	// same value --installed-sha compares against — recorded in the audit

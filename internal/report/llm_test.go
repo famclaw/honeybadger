@@ -262,3 +262,47 @@ func TestExtractJSONObject(t *testing.T) {
 		})
 	}
 }
+
+func TestAssembleLLMPromptRedactsDetectedSecretSpans(t *testing.T) {
+	// Build fake credentials at runtime — these are NOT real secrets.
+	fakeAWSKey := "AKIA" + "R7MYB2VN" + "KCZW3Q5X"
+
+	repo := &fetch.Repo{
+		URL: "https://github.com/example/plugin",
+		Files: map[string][]byte{
+			// The file prioritized by a finding must still have its
+			// detected secret span stripped before it leaves the process.
+			"config.go": []byte(`const awsKey = "` + fakeAWSKey + `"`),
+			"main.go":   []byte("package main\nfunc main() {}\n"),
+		},
+	}
+	findings := []scan.Finding{
+		{
+			Type:        "finding",
+			Severity:    "CRITICAL",
+			Check:       "secrets",
+			File:        "config.go",
+			Line:        1,
+			Message:     "aws-access-token matched",
+			Snippet:     `const awsKey = "[REDACTED]"`,
+			SecretValue: fakeAWSKey,
+		},
+	}
+
+	// Extra spans (e.g. from suppressed findings) must be redacted too.
+	suppressedSecret := "sk_extra_" + "SPANREDACTION0123456789abcdef"
+	repo.Files["billing.go"] = []byte(`const k = "` + suppressedSecret + `"`)
+
+	opts := LLMOptions{Paranoia: "family", RedactSpans: []string{suppressedSecret}}
+	prompt := AssembleLLMPrompt(repo, findings, opts)
+
+	if strings.Contains(prompt, fakeAWSKey) {
+		t.Error("prompt contains a detected secret span from findings")
+	}
+	if strings.Contains(prompt, suppressedSecret) {
+		t.Error("prompt contains a secret span from opts.RedactSpans")
+	}
+	if !strings.Contains(prompt, "[REDACTED]") {
+		t.Error("prompt does not contain the [REDACTED] marker")
+	}
+}

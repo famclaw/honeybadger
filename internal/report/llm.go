@@ -21,6 +21,12 @@ type LLMOptions struct {
 	Tier         string
 	ToolsRan     []string
 	ToolsSkipped []struct{ Name, Reason string }
+
+	// RedactSpans lists additional exact secret values to strip from source
+	// file content before it is sent to the LLM endpoint (e.g. secrets from
+	// suppressed findings). Spans detected on the findings passed to
+	// AssembleLLMPrompt are always redacted automatically.
+	RedactSpans []string
 }
 
 // LLMVerdict is the parsed response from the LLM.
@@ -119,8 +125,14 @@ func AssembleLLMPrompt(repo *fetch.Repo, findings []scan.Finding, opts LLMOption
 	headerLen := len(header) - 2 // subtract the %s placeholder
 	remaining := maxCharBudget - headerLen
 
+	// Redact detected secret spans before source content leaves the process:
+	// spans carried on the findings themselves plus any extra spans supplied
+	// by the caller (e.g. from suppressed findings).
+	spans := scan.CollectSecretSpans(findings)
+	spans = append(spans, opts.RedactSpans...)
+
 	// Prioritize files for inclusion
-	sourceBlock := buildSourceBlock(repo, findings, remaining)
+	sourceBlock := buildSourceBlock(repo, findings, remaining, spans)
 
 	return fmt.Sprintf(header, sourceBlock)
 }
@@ -166,7 +178,7 @@ func filePriority(path string, findingFiles map[string]bool) int {
 	return 5
 }
 
-func buildSourceBlock(repo *fetch.Repo, findings []scan.Finding, budget int) string {
+func buildSourceBlock(repo *fetch.Repo, findings []scan.Finding, budget int, redactSpans []string) string {
 	// Build set of files referenced in findings
 	findingFiles := make(map[string]bool)
 	for _, f := range findings {
@@ -194,8 +206,10 @@ func buildSourceBlock(repo *fetch.Repo, findings []scan.Finding, budget int) str
 	var buf strings.Builder
 	used := 0
 	for _, e := range entries {
-		content := repo.Files[e.path]
-		block := fmt.Sprintf("=== %s ===\n%s\n", e.path, string(content))
+		// Strip detected secret spans so raw credentials never reach the
+		// external LLM endpoint, even for files prioritized by findings.
+		content := scan.ReplaceSpans(string(repo.Files[e.path]), redactSpans)
+		block := fmt.Sprintf("=== %s ===\n%s\n", e.path, content)
 		if used+len(block) > budget {
 			// Try to include at least the filename
 			if used+len(e.path)+20 < budget {

@@ -51,12 +51,15 @@ func convertFinding(gf report.Finding, relPath string) (scan.Finding, bool) {
 	match := gf.Match
 
 	// Skip env var references — these are correct usage, not leaks.
-	if isEnvVarRef(secret) || isEnvVarRef(match) || isEnvVarRef(line) {
+	// Exclusions apply to the matched credential span only, not the whole
+	// line: an unrelated env reference or placeholder elsewhere on the line
+	// must not discard a genuine detector match.
+	if isEnvVarRef(secret) || isEnvVarRef(match) {
 		return scan.Finding{}, false
 	}
 
 	// Skip placeholder values.
-	if scan.IsPlaceholder(line) || scan.IsPlaceholder(secret) {
+	if scan.IsPlaceholder(secret) || scan.IsPlaceholder(match) {
 		return scan.Finding{}, false
 	}
 
@@ -68,6 +71,11 @@ func convertFinding(gf report.Finding, relPath string) (scan.Finding, bool) {
 		sev = reduceSeverity(sev)
 	}
 
+	// Remove the detector's exact spans from the line before building the
+	// snippet, so a detected credential can never appear in emitted output
+	// even when it consists of runs shorter than Redact's 30-char heuristic.
+	snippetLine := scan.RedactSpan(scan.RedactSpan(line, match), secret)
+
 	return scan.Finding{
 		Type:     "finding",
 		Severity: sev,
@@ -75,7 +83,11 @@ func convertFinding(gf report.Finding, relPath string) (scan.Finding, bool) {
 		File:     relPath,
 		Line:     gf.StartLine,
 		Message:  gf.Description,
-		Snippet:  scan.Redact(line, 100),
+		Snippet:  scan.Redact(snippetLine, 100),
+
+		// Carried for redaction at output boundaries (LLM prompts, audit);
+		// never serialized (json:"-").
+		SecretValue: secret,
 	}, true
 }
 

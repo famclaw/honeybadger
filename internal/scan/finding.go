@@ -39,6 +39,12 @@ type Finding struct {
 	Reason      string   `json:"reason,omitempty"` // e.g. "severity_unknown"
 	Exploited   bool     `json:"exploited,omitempty"`
 	EPSS        *EPSS    `json:"epss,omitempty"`
+
+	// SecretValue carries the exact matched credential value for secrets
+	// findings. It is deliberately excluded from JSON serialization so it
+	// can never reach emitted output; consumers use it to redact secret
+	// spans from LLM prompt inputs and model-derived audit text.
+	SecretValue string `json:"-"`
 }
 
 // EPSS contains FIRST's estimated probability and percentile for exploitation.

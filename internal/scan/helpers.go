@@ -121,6 +121,12 @@ func Redact(s string, maxLen int) string {
 	if len(s) > maxLen {
 		s = s[:maxLen] + "…"
 	}
+	return maskLongRuns(s)
+}
+
+// maskLongRuns replaces alphanumeric runs of 30 characters or more with
+// asterisks, keeping the first 4 and last 4 characters of each run.
+func maskLongRuns(s string) string {
 	result := []byte(s)
 	i := 0
 	for i < len(result) {
