@@ -1,9 +1,7 @@
 package fetch
 
 import (
-	"archive/tar"
 	"bytes"
-	"compress/gzip"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -53,29 +51,6 @@ func utf16BOM(s string, order binary.ByteOrder) []byte {
 		out = append(out, u2[:]...)
 	}
 	return out
-}
-
-func buildTarGz(t *testing.T, entries [][2]string) []byte {
-	t.Helper()
-	var buf bytes.Buffer
-	gw := gzip.NewWriter(&buf)
-	tw := tar.NewWriter(gw)
-	for _, e := range entries {
-		hdr := &tar.Header{Name: e[0], Mode: 0644, Size: int64(len(e[1]))}
-		if err := tw.WriteHeader(hdr); err != nil {
-			t.Fatalf("tar WriteHeader: %v", err)
-		}
-		if _, err := tw.Write([]byte(e[1])); err != nil {
-			t.Fatalf("tar Write: %v", err)
-		}
-	}
-	if err := tw.Close(); err != nil {
-		t.Fatalf("tar Close: %v", err)
-	}
-	if err := gw.Close(); err != nil {
-		t.Fatalf("gzip Close: %v", err)
-	}
-	return buf.Bytes()
 }
 
 func serveTarGz(t *testing.T, data []byte, calls *int32) *httptest.Server {
@@ -241,7 +216,7 @@ func TestTarballFetcherExpandedCap(t *testing.T) {
 	if err == nil {
 		t.Fatal("oversized expanded content succeeded; cap not enforced")
 	}
-	if !strings.Contains(err.Error(), "expanded") || !strings.Contains(err.Error(), "limit") {
+	if !strings.Contains(err.Error(), "total limit") {
 		t.Errorf("error %q does not report an honest expanded-limit breach", err)
 	}
 }

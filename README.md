@@ -300,15 +300,24 @@ with which rules, and which checks completed:
 | Field | Meaning |
 |-------|---------|
 | `provenance.source_digest` | SHA256 of the scanned repository content — the same value `--installed-sha` compares against |
-| `provenance.rules_digest` | SHA256 of the loaded rule set (one line per rule: id, severity, pattern count) |
+| `provenance.rules_digest` | SHA256 of the loaded rule set — one canonical identity line per rule covering every field that affects detection, including the pattern regexes themselves |
 | `provenance.rules_dir` | user rule dir merged over the embedded rules (empty when only embedded rules were in effect) |
 | `provenance.policy_trusted` | whether the target-authored `.honeybadgerignore` was trusted (`--trust-target-ignore` / `HONEYBADGER_TRUST_TARGET_IGNORE=1`) |
 | `provenance.suppress` | suppression decisions: count, applied vs ignored policy sources, and the rule IDs that matched |
 | `provenance.checks` | per-scanner status — `"ok"` or `"error: <message>"` — so a failed check cannot masquerade as a completed one |
 
 Records written before the provenance block was added remain decodable; the
-block is purely additive. An audit write failure warns on stderr without
-failing the approval.
+block is purely additive. An audit write failure warns on stderr and fails
+the gate (non-zero exit): a scan that cannot leave a durable receipt never
+exits 0.
+
+A matching `--installed-sha` only short-circuits to PASS when the audit DB
+(`--db`) already holds a complete PASS record for the same source content
+under the same policy (paranoia level, rules digest, trust decision), with no
+failed checks. Without such a record the full scan runs — a
+caller-supplied digest alone never authorizes PASS. A reused PASS is appended
+to the audit DB as a receipt record with `"audit_reused": true`; `--force`
+bypasses reuse entirely.
 
 ## Project structure
 

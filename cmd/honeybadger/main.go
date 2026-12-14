@@ -2,6 +2,9 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
@@ -208,6 +211,19 @@ func run(cfg runConfig) (int, error) {
 		return 1, fmt.Errorf("loading rules: %w", err)
 	}
 
+	// Rule provenance: one identity line per loaded rule covering every
+	// field that affects detection behavior (including the pattern regexes
+	// themselves). Two rule sets with materially different detection cannot
+	// claim the same digest.
+	rulesDigest := store.RulesDigest(ruleIdentities(rs))
+
+	// Determine if we should trust target ignore rules based on either:
+	// 1. Explicit --trust-target-ignore flag
+	// 2. HONEYBADGER_TRUST_TARGET_IGNORE=1 environment variable
+	// Resolved up front: it is part of the policy fingerprint the
+	// --installed-sha trust lookup matches against.
+	trustTargetIgnore := cfg.TrustTargetIgnore || os.Getenv("HONEYBADGER_TRUST_TARGET_IGNORE") == "1"
+
 	// 1. Parse paranoia level
 	paranoia, err := scan.ParseParanoia(cfg.Paranoia)
 	if err != nil {
@@ -288,27 +304,12 @@ func run(cfg runConfig) (int, error) {
 		return 1, fmt.Errorf("fetching repo: %w", err)
 	}
 
-	// 13a. Update verification: --installed-sha
-	// --force bypasses this audit cache so the scan always runs
-	// ("force scan even if already audited").
-	if cfg.InstalledSHA != "" && !cfg.Force {
-		archiveHash := engine.ComputeRepoHash(repo)
-		if archiveHash == cfg.InstalledSHA {
-			if err := emitter.Emit(engine.ResultEarlyEvent{
-				Type:      "result",
-				Verdict:   "PASS",
-				Reasoning: "Installed SHA matches fetched repository content",
-			}); err != nil {
-				return 1, fmt.Errorf("writing output: %w", err)
-			}
-			return 0, nil
-		}
-		// SHA differs, proceed with full scan
-	}
-
-	// 7. Run scanners
+	// scanOpts is built once, before the trust shortcut, so the trust
+	// query's expected-check set is derived from the exact options object
+	// the real scan runs with. Building it from a separate literal could
+	// let a record written under a narrower configuration anchor trust
+	// for a broader invocation.
 	effectiveParanoiaLevel, _ := scan.ParseParanoia(effectiveParanoia)
-
 	scanOpts := scan.Options{
 		Paranoia:          effectiveParanoiaLevel,
 		Format:            cfg.Format,
@@ -329,6 +330,128 @@ func run(cfg runConfig) (int, error) {
 		ToolBaseline:      cfg.ToolBaseline,
 	}
 
+	// Trust-fingerprint inputs: options that change which checks this
+	// invocation runs must be pinned into the audit trust query, or a PASS
+	// recorded under a narrower configuration could authorize a broader
+	// reuse. Declared here (before the shortcut) because the query needs
+	// them, and llmRequested feeds the expected-check set.
+	llmRequested := scan.AtLeast(paranoia, scan.ParanoiaFamily) && cfg.LLMEndpoint != "" && !cfg.Offline
+	operatorIgnoreDigest, iodErr := operatorFileDigest(cfg.IgnoreFile)
+	if iodErr != nil {
+		// Fail closed: without a digest pin, trust lookup is skipped and
+		// the full scan runs (and will surface the ignore-file error).
+		fmt.Fprintf(os.Stderr, "warning: cannot fingerprint operator ignore file: %v; audit trust lookup skipped\n", iodErr)
+	}
+	// The tool manifest and baseline change what the mcptool scanner
+	// analyzes (which tool definitions are checked, which removed tools
+	// count as rug-pull) without changing the scanner list, so their
+	// digests join the trust fingerprint: a PASS recorded under one
+	// manifest or baseline must not authorize an invocation under a
+	// different one (or under none).
+	toolManifestDigest, tmdErr := operatorFileDigest(cfg.ToolManifest)
+	if tmdErr != nil {
+		fmt.Fprintf(os.Stderr, "warning: cannot fingerprint tool manifest: %v; audit trust lookup skipped\n", tmdErr)
+	}
+	toolBaselineDigest, tbdErr := operatorFileDigest(cfg.ToolBaseline)
+	if tbdErr != nil {
+		fmt.Fprintf(os.Stderr, "warning: cannot fingerprint tool baseline: %v; audit trust lookup skipped\n", tbdErr)
+	}
+	// The installed tool hash feeds rug-pull detection and the LLM
+	// endpoint/model can escalate the verdict, so both join the trust
+	// fingerprint: a PASS recorded under one tool hash or LLM identity
+	// must not authorize an invocation under a different one (or under
+	// none). The LLM API key is never digested or recorded.
+	toolHashDigest := valueDigest(cfg.InstalledToolHash)
+	llmIdentityDigest := ""
+	if cfg.LLMEndpoint != "" {
+		llmIdentityDigest = valueDigest(cfg.LLMEndpoint + "\x00" + cfg.LLMModel)
+	}
+	// The target-authored .honeybadgerignore content is resolved from the
+	// fetched repo, with a filesystem fallback for local-path scans so the
+	// target policy is not silently skipped when it was not captured in
+	// repo.Files. When the target policy is trusted, its content decides
+	// which findings are suppressed and therefore which findings a PASS
+	// attests to — and a local --path scan can leave the repo-root file
+	// outside the walked subtree, so the source digest does not cover it.
+	// Pin its digest into the trust fingerprint (only when trusted: an
+	// untrusted file never affects the verdict) so a PASS recorded under
+	// one target policy cannot authorize an invocation under a different
+	// one.
+	targetIgnoreContent := resolveTargetIgnoreContent(repo)
+	targetIgnoreDigest := ""
+	if trustTargetIgnore {
+		targetIgnoreDigest = valueDigest(string(targetIgnoreContent))
+	}
+	expectedChecks := engine.BuildScannerNames(scanOpts)
+	if llmRequested {
+		expectedChecks = append(expectedChecks, "llm")
+	}
+
+	// 13a. Update verification: --installed-sha
+	// --force bypasses this audit cache so the scan always runs
+	// ("force scan even if already audited").
+	// A caller-supplied digest alone must never authorize PASS: the
+	// shortcut fires only when the audit DB holds a complete PASS record
+	// for this exact source content under the same policy (paranoia +
+	// rules digest + trust decision + network tier + operator ignore-file
+	// digest + target ignore-file digest + tool manifest/baseline digests
+	// + tool hash digest + LLM identity digest + expected check coverage
+	// + a fetch with zero coverage warnings).
+	// Without a trusted record the full scan runs — fail-closed.
+	if cfg.InstalledSHA != "" && !cfg.Force && iodErr == nil && tmdErr == nil && tbdErr == nil {
+		// The current fetch's coverage state joins the trust decision:
+		// coverage warnings (out-of-tree symlinks, unreadable files,
+		// unopenable ZIP entries) do not change repo.Files, so the
+		// source digest alone cannot see them. A PASS recorded by an
+		// earlier clean scan must not authorize this invocation while
+		// its fetch is coverage-incomplete; any warning forces the
+		// full scan, whose verdict reflects the warnings.
+		archiveHash := engine.ComputeRepoHash(repo)
+		if archiveHash == cfg.InstalledSHA && cfg.DBPath != "" && len(repo.CoverageWarnings) == 0 {
+			trusted, terr := store.FindTrustedPass(cfg.DBPath, store.TrustQuery{
+				SourceDigest:         archiveHash,
+				EffectiveParanoia:    effectiveParanoia,
+				RulesDigest:          rulesDigest,
+				PolicyTrusted:        trustTargetIgnore,
+				Tier:                 tier,
+				OperatorIgnoreDigest: operatorIgnoreDigest,
+				TargetIgnoreDigest:   targetIgnoreDigest,
+				ToolManifestDigest:   toolManifestDigest,
+				ToolBaselineDigest:   toolBaselineDigest,
+				ToolHashDigest:       toolHashDigest,
+				LLMIdentityDigest:    llmIdentityDigest,
+				ExpectedChecks:       expectedChecks,
+			})
+			if terr != nil {
+				fmt.Fprintf(os.Stderr, "warning: audit trust lookup failed: %v; running full scan\n", terr)
+			}
+			if trusted != nil {
+				// The durable receipt is written BEFORE the PASS result
+				// event: a consumer gating on parsed result events must
+				// never see an unqualified PASS for an invocation that
+				// could not leave a receipt in the audit DB.
+				receipt := store.NewReuseReceipt(trusted, archiveHash, rulesDigest, cfg.RulesDir, effectiveParanoia, string(paranoia), tier, sandboxType, operatorIgnoreDigest, targetIgnoreDigest, toolManifestDigest, toolBaselineDigest, toolHashDigest, llmIdentityDigest, trustTargetIgnore, time.Now().UTC().Format(time.RFC3339), time.Since(start).Milliseconds())
+				if err := store.WriteAudit(cfg.DBPath, receipt); err != nil {
+					fmt.Fprintf(os.Stderr, "warning: audit write failed: %v\n", err)
+					return 1, nil
+				}
+				if err := emitter.Emit(engine.ResultEarlyEvent{
+					Type:      "result",
+					Verdict:   "PASS",
+					Reasoning: fmt.Sprintf("Installed SHA matches fetched repository content; trusted prior PASS record (scanned %s) found in audit DB", trusted.ScannedAt),
+				}); err != nil {
+					return 1, fmt.Errorf("writing output: %w", err)
+				}
+				return 0, nil
+			}
+			// No trusted complete PASS record for this source+policy:
+			// fall through and run the full scan.
+		}
+		// SHA differs (or no audit DB to verify against), proceed with full scan
+	}
+
+	// 7. Run scanners (scanOpts was built above the trust shortcut so the
+	// expected-check set and the real scanner list share one options object)
 	if err := emitter.Emit(engine.NewProgressEvent("scan", "Running security scanners...")); err != nil {
 		fmt.Fprintf(os.Stderr, "warning: failed to write progress: %v\n", err)
 	}
@@ -366,21 +489,11 @@ func run(cfg runConfig) (int, error) {
 	// 7b. Apply .honeybadgerignore suppression before emitting.
 	var suppressedCount int
 
-	// Load suppression policy.
-	// The target .honeybadgerignore content is resolved from the fetched repo,
-	// with a filesystem fallback for local-path scans so the target policy is
-	// not silently skipped when it was not captured in repo.Files.
-	targetIgnoreContent := resolveTargetIgnoreContent(repo)
-
-	// Determine if we should trust target ignore rules based on either:
-	// 1. Explicit --trust-target-ignore flag
-	// 2. HONEYBADGER_TRUST_TARGET_IGNORE=1 environment variable
-	trustTargetIgnore := cfg.TrustTargetIgnore || os.Getenv("HONEYBADGER_TRUST_TARGET_IGNORE") == "1"
-
-	// Load policy with either content from repo or fall back to filesystem.
-	// Only the operator-supplied --ignore-file can make this fatal; a malformed
-	// target .honeybadgerignore is untrusted by default and degrades to the
-	// warning below instead of aborting.
+	// Load the suppression policy with the target content resolved above
+	// (before the trust shortcut, which pins its digest into the audit
+	// fingerprint). Only the operator-supplied --ignore-file can make this
+	// fatal; a malformed target .honeybadgerignore is untrusted by default
+	// and degrades to the warning below instead of aborting.
 	policy, err := ignore.LoadPolicyFromContent(targetIgnoreContent, cfg.IgnoreFile, trustTargetIgnore)
 	if err != nil {
 		return 1, ignorePolicyLoadError(cfg.IgnoreFile, err)
@@ -434,7 +547,8 @@ func run(cfg runConfig) (int, error) {
 	// 9. LLM verdict
 	var llmVerdict *report.LLMVerdict
 	llmUsed := false
-	if scan.AtLeast(paranoia, scan.ParanoiaFamily) && cfg.LLMEndpoint != "" && !cfg.Offline {
+	llmFailure := ""
+	if llmRequested {
 		if err := emitter.Emit(engine.NewProgressEvent("llm", "Asking LLM for verdict...")); err != nil {
 			fmt.Fprintf(os.Stderr, "warning: failed to write progress: %v\n", err)
 		}
@@ -454,18 +568,34 @@ func run(cfg runConfig) (int, error) {
 			if llmCtx.Err() == context.DeadlineExceeded {
 				msg = fmt.Sprintf("LLM timed out after %v — using static findings only", cfg.LLMTimeout)
 			}
+			llmFailure = msg
 			if err := emitter.Emit(engine.NewProgressEvent("llm", msg)); err != nil {
 				fmt.Fprintf(os.Stderr, "warning: failed to write progress: %v\n", err)
 			}
 		} else if v != nil {
 			llmVerdict = v
 			llmUsed = true
+		} else {
+			llmFailure = "LLM returned no verdict — using static findings only"
+			if err := emitter.Emit(engine.NewProgressEvent("llm", llmFailure)); err != nil {
+				fmt.Fprintf(os.Stderr, "warning: failed to write progress: %v\n", err)
+			}
 		}
 	}
 
 	// 10. Compute final verdict
 	scannerNames := engine.BuildScannerNames(scanOpts)
 	checkResults := engine.NewCheckResultsFromErrors(scannerNames, runtimeErrors)
+	// A requested LLM analysis must appear in the check status: completed
+	// (PASS) or degraded (FAIL). Silent absence let static findings earn a
+	// PASS even when the configured analysis never ran.
+	if llmRequested {
+		if llmFailure != "" {
+			checkResults.RecordCheck("llm", "FAIL", llmFailure)
+		} else {
+			checkResults.RecordCheck("llm", "PASS", "")
+		}
+	}
 	verdict, reasoning, keyFinding := engine.ComputeVerdictWithCheckStatus(allFindings, paranoia, llmVerdict, checkResults)
 
 	// sourceDigest is the SHA256 of the fetched repository content — the
@@ -504,12 +634,63 @@ func run(cfg runConfig) (int, error) {
 		}
 	}
 
-	// 11. Emit final result
 	// Attested mirrors the attestation scanner's configured-workflow finding
 	// (att-gh-workflow-configured): true only when that finding is present in
 	// the emitted set, never a hardcoded value, so CLI and MCP report the same
 	// fact.
 	attested := attestationPresent(allFindings)
+
+	// Write audit if --db provided, BEFORE the result event is emitted:
+	// the invariant the --installed-sha reuse path enforces (a durable
+	// receipt must precede any unqualified PASS) applies to the full-scan
+	// path too — a consumer gating on parsed result events must never see
+	// a PASS for a scan that could not leave a record. The record mirrors
+	// the final result fields and appends a provenance block: source digest
+	// (same value --installed-sha compares against), rules/policy version,
+	// suppression decisions, and per-check completed/failed status.
+	if cfg.DBPath != "" {
+		suppressedRules := make([]string, 0, len(outcome.Suppressed))
+		for _, s := range outcome.Suppressed {
+			suppressedRules = append(suppressedRules, s.MatchedBy.RuleID)
+		}
+		// Rule identities are resolved once, up front (see rulesDigest above).
+		record := store.NewAuditRecord(
+			verdict, reasoning, keyFinding,
+			findingCounts,
+			cveCount, cveMaxSev,
+			attested, cfg.LLMModel, llmUsed,
+			string(paranoia), effectiveParanoia, tier, sandboxType,
+			time.Now().UTC().Format(time.RFC3339),
+			time.Since(start).Milliseconds(),
+			sourceDigest,
+			rulesDigest,
+			cfg.RulesDir,
+			operatorIgnoreDigest,
+			targetIgnoreDigest,
+			toolManifestDigest,
+			toolBaselineDigest,
+			toolHashDigest,
+			llmIdentityDigest,
+			trustTargetIgnore,
+			suppressedCount,
+			outcome.Applied, outcome.Ignored,
+			suppressedRules,
+			checksToRecord(checkResults),
+		)
+		if err := store.WriteAudit(cfg.DBPath, record); err != nil {
+			fmt.Fprintf(os.Stderr, "warning: audit write failed: %v\n", err)
+			// A requested audit persistence failure fails the gate: a scan
+			// that cannot leave a durable receipt must not exit 0 — and no
+			// result event is emitted, so a consumer gating on result
+			// events never sees an unqualified PASS for this scan.
+			if code := engine.ExitCodeForVerdict(verdict); code != 0 {
+				return code, nil
+			}
+			return 1, nil
+		}
+	}
+
+	// 11. Emit final result
 	result := engine.ResultEvent{
 		Type:              "result",
 		Verdict:           verdict,
@@ -546,42 +727,6 @@ func run(cfg runConfig) (int, error) {
 		}
 	}
 
-	// Write audit if --db provided. The record mirrors the final result
-	// fields and appends a provenance block: source digest (same value
-	// --installed-sha compares against), rules/policy version, suppression
-	// decisions, and per-check completed/failed status.
-	if cfg.DBPath != "" {
-		suppressedRules := make([]string, 0, len(outcome.Suppressed))
-		for _, s := range outcome.Suppressed {
-			suppressedRules = append(suppressedRules, s.MatchedBy.RuleID)
-		}
-		// Rule identities: one "id|severity|patterns" line per loaded rule.
-		ruleIDs := make([]string, 0, len(rs.All()))
-		for _, r := range rs.All() {
-			ruleIDs = append(ruleIDs, fmt.Sprintf("%s|%s|%d", r.ID, r.Severity, len(r.Patterns)))
-		}
-		record := store.NewAuditRecord(
-			verdict, reasoning, keyFinding,
-			findingCounts,
-			cveCount, cveMaxSev,
-			attested, cfg.LLMModel, llmUsed,
-			string(paranoia), effectiveParanoia, tier, sandboxType,
-			time.Now().UTC().Format(time.RFC3339),
-			time.Since(start).Milliseconds(),
-			sourceDigest,
-			store.RulesDigest(ruleIDs),
-			cfg.RulesDir,
-			trustTargetIgnore,
-			suppressedCount,
-			outcome.Applied, outcome.Ignored,
-			suppressedRules,
-			checksToRecord(checkResults),
-		)
-		if err := store.WriteAudit(cfg.DBPath, record); err != nil {
-			fmt.Fprintf(os.Stderr, "warning: audit write failed: %v\n", err)
-		}
-	}
-
 	// 12. Exit code
 	return engine.ExitCodeForVerdict(verdict), nil
 }
@@ -598,6 +743,30 @@ func checksToRecord(checkResults engine.CheckResults) map[string]string {
 		} else {
 			out[c.Name] = "ok"
 		}
+	}
+	return out
+}
+
+// ruleIdentities encodes each loaded rule as one compact JSON identity line
+// for the audit rules digest, in rule order (store.RulesDigest sorts them).
+// Marshaling the whole rule — rather than an allow-list projection — keeps
+// the digest honest by construction: every exported field (today and in
+// future rule-schema versions, including the pattern regexes themselves) is
+// covered, so two rule sets that differ in any detection-relevant content
+// cannot claim the same digest. encoding/json skips the unexported compiled
+// state, so this marshals only the declarative rule content.
+func ruleIdentities(rs *rules.RuleSet) []string {
+	all := rs.All()
+	out := make([]string, 0, len(all))
+	for _, r := range all {
+		b, err := json.Marshal(r)
+		if err != nil {
+			// Rule fields are plain strings and slices and cannot fail to
+			// marshal; fall back to a content-free identity so the digest
+			// still varies per rule set.
+			b = []byte(fmt.Sprintf("%q", r.ID))
+		}
+		out = append(out, string(b))
 	}
 	return out
 }
@@ -639,6 +808,37 @@ func ignorePolicyLoadError(operatorFile string, err error) error {
 		"operator policy file (--ignore-file %q) failed to load; it is trusted operator input and must parse. "+
 			"The target's own .honeybadgerignore is a separate, untrusted-by-default source and only produces a warning, not this error. "+
 			"Underlying error: %w", operatorFile, err)
+}
+
+// operatorFileDigest returns the SHA256 of an operator-supplied file's
+// content (--ignore-file, --tool-manifest, --tool-baseline), or "" when no
+// file is supplied. The digest pins operator input into the audit trust
+// query: a PASS recorded under one operator input must not authorize an
+// invocation under a different one (or under none). An unreadable file is
+// an error — the caller fails closed by skipping the trust lookup and
+// running the full scan.
+func operatorFileDigest(path string) (string, error) {
+	if path == "" {
+		return "", nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+// valueDigest pins a string-valued operator input (tool hash, LLM
+// endpoint+model identity) into the audit trust fingerprint: the SHA256 of
+// the value, or "" when no value was supplied. Never apply it to the LLM
+// API key — keys are credentials, not identity.
+func valueDigest(value string) string {
+	if value == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(value))
+	return hex.EncodeToString(sum[:])
 }
 
 func serveMCP(rulesDir string) error {

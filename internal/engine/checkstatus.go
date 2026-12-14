@@ -81,6 +81,23 @@ func NewCheckResultsFromErrors(scannerNames []string, runtimeErrors []scan.Runti
 	}
 }
 
+// RecordCheck appends or replaces a single named check result on a
+// CheckResults built by NewCheckResultsFromErrors. Non-scanner checks (such
+// as the requested LLM analysis) use this so a requested-but-failed check is
+// tracked like a failed scanner: it downgrades PASS/WARN to INCOMPLETE via
+// ComputeVerdictWithCheckStatus instead of vanishing from the check status.
+// verdict must be "PASS" for a completed check or "FAIL" for a degraded one;
+// errMsg carries the failure detail for the FAIL case.
+func (c *CheckResults) RecordCheck(name, verdict, errMsg string) {
+	for i := range c.Results {
+		if c.Results[i].Name == name {
+			c.Results[i] = CheckResult{Name: name, Verdict: verdict, Error: errMsg}
+			return
+		}
+	}
+	c.Results = append(c.Results, CheckResult{Name: name, Verdict: verdict, Error: errMsg})
+}
+
 // ComputeVerdictWithCheckStatus computes the verdict considering both findings and check status
 func ComputeVerdictWithCheckStatus(findings []scan.Finding, paranoia scan.ParanoiaLevel, llmVerdict *report.LLMVerdict, checkResults CheckResults) (string, string, string) {
 	// First compute the base verdict from findings
