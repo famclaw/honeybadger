@@ -15,7 +15,7 @@ import (
 	"testing"
 )
 
-func TestDominantRoot(t *testing.T) {
+func TestCommonRoot(t *testing.T) {
 	tests := []struct {
 		name  string
 		names []string
@@ -26,14 +26,14 @@ func TestDominantRoot(t *testing.T) {
 		{"single root stripped", []string{"dir/a.txt", "dir/sub/b.txt"}, "dir/"},
 		{"multi root tie kept", []string{"a/one.txt", "b/two.txt"}, ""},
 		{"stray root entry does not veto", []string{"repo-main/a.txt", "repo-main/b.txt", ".gitattributes"}, "repo-main/"},
-		{"plurality root stripped", []string{"a/one.txt", "a/two.txt", "b/three.txt"}, "a/"},
+		{"mixed roots not stripped", []string{"a/one.txt", "a/two.txt", "b/three.txt"}, ""},
 		{"dotdot root not stripped", []string{"../a.txt", "../b.txt"}, ""},
 		{"dot root not stripped", []string{"./a.txt", "./b.txt"}, ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := dominantRoot(tt.names); got != tt.want {
-				t.Errorf("dominantRoot(%q) = %q, want %q", tt.names, got, tt.want)
+			if got := commonRoot(tt.names); got != tt.want {
+				t.Errorf("commonRoot(%q) = %q, want %q", tt.names, got, tt.want)
 			}
 		})
 	}
@@ -125,16 +125,16 @@ func TestIndexArchiveEntries_DotPrefixedNormalized(t *testing.T) {
 	if err != nil {
 		t.Fatalf("indexArchiveEntries: %v", err)
 	}
-	// "./" is normalized away, then the dominant root "dir/" is stripped
+	// "./" is normalized away, then the common root "dir/" is stripped
 	// exactly as for a non-prefixed single-root archive.
 	if _, ok := files["a.txt"]; !ok {
 		t.Errorf("./ prefix not normalized; keys = %v", keysOf(files))
 	}
 }
 
-func TestIndexArchiveEntries_StrayRootEntryKeepsDominantStripping(t *testing.T) {
+func TestIndexArchiveEntries_StrayRootEntryKeepsCommonStripping(t *testing.T) {
 	// A stray root-level entry (mixed-layout archive) must not disable
-	// stripping for the dominant root, nor lose its own stored path.
+	// stripping for the unanimous common root, nor lose its own stored path.
 	entries := []archiveEntry{
 		{name: "repo-main/README.md", content: []byte("hello")},
 		{name: "repo-main/src/app.go", content: []byte("package app")},
@@ -145,7 +145,7 @@ func TestIndexArchiveEntries_StrayRootEntryKeepsDominantStripping(t *testing.T) 
 		t.Fatalf("indexArchiveEntries: %v", err)
 	}
 	if _, ok := files["README.md"]; !ok {
-		t.Errorf("dominant root not stripped; keys = %v", keysOf(files))
+		t.Errorf("common root not stripped; keys = %v", keysOf(files))
 	}
 	if _, ok := files["src/app.go"]; !ok {
 		t.Errorf("nested path not stripped; keys = %v", keysOf(files))
@@ -155,6 +155,56 @@ func TestIndexArchiveEntries_StrayRootEntryKeepsDominantStripping(t *testing.T) 
 	}
 	if scope.selected != 3 || scope.entries != 3 {
 		t.Errorf("scope = %+v, want selected=3 entries=3", scope)
+	}
+}
+
+func TestIndexArchiveEntries_MixedTopLevelDirsNotStripped(t *testing.T) {
+	// A monorepo subdirectory tarball with two top-level dirs: plurality
+	// stripping would rewrite src/ paths onto the root while leaving lib/ at
+	// its stored path, so path-classifying consumers would see inconsistent
+	// roots. Nothing may be stripped; both dirs stay distinct.
+	entries := []archiveEntry{
+		{name: "src/a.go", content: []byte("package a")},
+		{name: "src/b.go", content: []byte("package b")},
+		{name: "src/c.go", content: []byte("package c")},
+		{name: "lib/d.go", content: []byte("package d")},
+	}
+	files, _, err := indexArchiveEntries(entries, "")
+	if err != nil {
+		t.Fatalf("indexArchiveEntries: %v", err)
+	}
+	for _, want := range []string{"src/a.go", "src/b.go", "src/c.go", "lib/d.go"} {
+		if _, ok := files[want]; !ok {
+			t.Errorf("expected path %q; keys = %v", want, keysOf(files))
+		}
+	}
+	if _, ok := files["a.go"]; ok {
+		t.Errorf("plurality root stripped anyway; keys = %v", keysOf(files))
+	}
+}
+
+func TestIndexArchiveEntries_StrippingDoesNotCreateStrayCollision(t *testing.T) {
+	// repo-main/README.md plus a root-level README.md with different bytes:
+	// stripping would merge both onto "README.md" and hard-fail the fetch on
+	// a collision stripping itself created. Stripping must be skipped so both
+	// files stay distinct and scannable.
+	entries := []archiveEntry{
+		{name: "repo-main/README.md", content: []byte("wrapper readme")},
+		{name: "repo-main/src/app.go", content: []byte("package app")},
+		{name: "README.md", content: []byte("stray readme")},
+	}
+	files, _, err := indexArchiveEntries(entries, "")
+	if err != nil {
+		t.Fatalf("indexArchiveEntries: %v", err)
+	}
+	if string(files["repo-main/README.md"]) != "wrapper readme" {
+		t.Errorf("wrapper readme lost or merged; keys = %v", keysOf(files))
+	}
+	if string(files["README.md"]) != "stray readme" {
+		t.Errorf("stray readme lost or merged; keys = %v", keysOf(files))
+	}
+	if string(files["repo-main/src/app.go"]) != "package app" {
+		t.Errorf("nested entry lost; keys = %v", keysOf(files))
 	}
 }
 
