@@ -420,6 +420,89 @@ func TestLocalFetcher_CleanDirectoryNoWarnings(t *testing.T) {
 	}
 }
 
+func hasCoverageCheck(warnings []CoverageWarning, check string) bool {
+	for _, w := range warnings {
+		if w.Type == "coverage-incomplete" && w.Check == check {
+			return true
+		}
+	}
+	return false
+}
+
+// A local walk that yields no files must not earn an unqualified PASS:
+// the scan would run over nothing. Fail closed with a coverage warning,
+// mirroring the archive-empty rule.
+func TestLocalFetcher_EmptyDirectoryWarns(t *testing.T) {
+	dir := t.TempDir()
+	repo, err := (&LocalFetcher{}).Fetch(context.Background(), dir, FetchOptions{})
+	if err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+	if !hasCoverageCheck(repo.CoverageWarnings, "local-empty") {
+		t.Errorf("empty directory produced no local-empty warning; warnings = %+v", repo.CoverageWarnings)
+	}
+	if len(repo.Files) != 0 {
+		t.Errorf("empty directory scanned %d files; keys = %v", len(repo.Files), keysOf(repo.Files))
+	}
+}
+
+// filepath.Walk lstats the root, so a symlinked root directory is never
+// descended into and the walk covers zero files. The symlinked root must
+// fail closed instead of passing over nothing.
+func TestLocalFetcher_SymlinkedRootWarns(t *testing.T) {
+	base := t.TempDir()
+	real := filepath.Join(base, "real")
+	if err := os.Mkdir(real, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(real, "a.txt"), []byte("fine"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	repo, err := (&LocalFetcher{}).Fetch(context.Background(), link, FetchOptions{})
+	if err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+	if !hasCoverageCheck(repo.CoverageWarnings, "local-empty") {
+		t.Errorf("symlinked root produced no local-empty warning; warnings = %+v", repo.CoverageWarnings)
+	}
+}
+
+// Binary assets are legitimately out of scan scope, not a coverage gap:
+// a directory holding only binary content must not degrade the verdict
+// with an empty-scan warning (archive parity).
+func TestLocalFetcher_BinaryOnlyNoEmptyWarning(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "data.bin"), []byte{0x00, 0x01, 0x02}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	repo, err := (&LocalFetcher{}).Fetch(context.Background(), dir, FetchOptions{})
+	if err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+	if hasCoverageCheck(repo.CoverageWarnings, "local-empty") {
+		t.Errorf("binary-only directory produced local-empty warning; warnings = %+v", repo.CoverageWarnings)
+	}
+}
+
+func TestLocalFetcher_SubPathEmptyDirWarns(t *testing.T) {
+	dir := t.TempDir()
+	sub := filepath.Join(dir, "empty")
+	if err := os.Mkdir(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	repo, err := (&LocalFetcher{}).Fetch(context.Background(), dir, FetchOptions{SubPath: "empty"})
+	if err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+	if !hasCoverageCheck(repo.CoverageWarnings, "local-empty") {
+		t.Errorf("empty SubPath produced no local-empty warning; warnings = %+v", repo.CoverageWarnings)
+	}
+}
+
 // buildStoredZip returns a zip archive holding one stored (uncompressed)
 // entry named name.
 func buildStoredZip(t *testing.T, name, content string) []byte {

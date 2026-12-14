@@ -104,6 +104,7 @@ func (l *LocalFetcher) Fetch(ctx context.Context, path string, opts FetchOptions
 
 	files := make(map[string][]byte)
 	var coverage []CoverageWarning
+	seenRegular := 0
 	root := path
 	if opts.SubPath != "" {
 		root = filepath.Join(path, opts.SubPath)
@@ -175,6 +176,10 @@ func (l *LocalFetcher) Fetch(ctx context.Context, path string, opts FetchOptions
 		if !info.Mode().IsRegular() {
 			return nil
 		}
+		// Every regular file counts toward coverage even when its content
+		// ends up out of scan scope (binary assets): a file that exists is
+		// not an empty walk.
+		seenRegular++
 
 		if isBinaryExtension(fpath) {
 			return nil
@@ -236,6 +241,24 @@ func (l *LocalFetcher) Fetch(ctx context.Context, path string, opts FetchOptions
 	})
 	if err != nil {
 		return nil, fmt.Errorf("local: walking directory: %w", err)
+	}
+
+	// A local walk that yielded no files must not earn an unqualified PASS:
+	// the scan would run over nothing. This also closes the symlinked-root
+	// path — filepath.Walk lstats the root, so a symlinked directory is
+	// never descended into and the walk covers zero files. Fail closed with
+	// a coverage warning, mirroring the archive-empty rule.
+	if seenRegular == 0 {
+		message := "Local scan yielded no in-scope files to scan"
+		if opts.SubPath != "" {
+			message = fmt.Sprintf("SubPath %q matched no file in the local directory", opts.SubPath)
+		}
+		coverage = append(coverage, CoverageWarning{
+			Type:     "coverage-incomplete",
+			Severity: "MEDIUM",
+			Check:    "local-empty",
+			Message:  message,
+		})
 	}
 
 	// Try to read HEAD SHA from .git
