@@ -442,21 +442,50 @@ func commonRoot(names []string) string {
 	return root + "/"
 }
 
+// candidateRoot returns the wrapper prefix shared by every entry that
+// carries a top-level directory, ignoring root-level strays. It exists only
+// to interpret SubPath selections written against the wrapper-relative
+// layout: when a stray vetoes stripping, keys keep their stored prefix, but
+// "--path sub/" must still select the entries it names in the wrapper view
+// instead of degrading a clean scan to the archive-empty warning. Returns
+// "" when the voting entries do not agree on one first component.
+func candidateRoot(names []string) string {
+	root := ""
+	for _, n := range names {
+		first, rest, ok := strings.Cut(n, "/")
+		if !ok || first == "" || first == "." || first == ".." || rest == "" {
+			continue // root-level entry: does not vote for a candidate root
+		}
+		if root == "" {
+			root = first
+		} else if root != first {
+			return ""
+		}
+	}
+	if root == "" {
+		return ""
+	}
+	return root + "/"
+}
+
 // indexArchiveEntries maps archive entries to repo-relative paths.
 //
 // A leading "./" is normalized away, then the common root is stripped: when
 // every entry shares one top-level directory (the usual "<repo>-<ref>/"
 // archive layout), that prefix is removed. Any root-level entry — including
 // dotfiles — vetoes stripping archive-wide, so flat, wrapper-less archives
-// are never flattened onto wrapper-relative keys. Entries that map to the
-// same relative path are rejected unless their content is byte-identical, so
-// no scanned content can be silently dropped.
+// are never flattened onto wrapper-relative keys. A SubPath selection
+// matches either an entry's stored path or its wrapper-relative form, so
+// --path keeps selecting wrapper entries when a stray vetoes stripping.
+// Entries that map to the same relative path are rejected unless their
+// content is byte-identical, so no scanned content can be silently dropped.
 func indexArchiveEntries(entries []archiveEntry, subPath string) (map[string][]byte, archiveScope, error) {
 	names := make([]string, len(entries))
 	for i, e := range entries {
 		names[i] = strings.TrimPrefix(e.name, "./")
 	}
 	root := commonRoot(names)
+	cand := candidateRoot(names)
 	scope := archiveScope{entries: len(entries)}
 
 	files := make(map[string][]byte, len(entries))
@@ -465,8 +494,19 @@ func indexArchiveEntries(entries []archiveEntry, subPath string) (map[string][]b
 		if path == "" {
 			continue
 		}
-		if subPath != "" && !strings.HasPrefix(path, subPath) {
-			continue
+		if subPath != "" {
+			// The selection may be written against either layout: the
+			// stored path (what the entry is named in the archive) or the
+			// wrapper-relative candidate (what it would be called with the
+			// wrapper root stripped). When a stray vetoes stripping, keys
+			// keep their stored prefix, and matching only the keying form
+			// would degrade a clean --path sub/ scan to the archive-empty
+			// warning.
+			stored := names[i]
+			stripped := strings.TrimPrefix(names[i], cand)
+			if !strings.HasPrefix(stored, subPath) && !strings.HasPrefix(stripped, subPath) {
+				continue
+			}
 		}
 		// The selection covers this entry even when its content is binary;
 		// binary assets are legitimately out of scan scope and must not be

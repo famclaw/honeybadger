@@ -162,6 +162,68 @@ func TestIndexArchiveEntries_StrayRootEntryVetoesStripping(t *testing.T) {
 	}
 }
 
+func TestIndexArchiveEntries_SubPathMatchesWrapperFormWhenStrayVetoesStripping(t *testing.T) {
+	// A stray root-level entry vetoes stripping, so keys keep their stored
+	// prefix. A SubPath written against the wrapper-relative layout must
+	// still select the entry it names: matching only the stripped form
+	// degraded a clean --path sub/ scan to the archive-empty warning.
+	entries := []archiveEntry{
+		{name: "repo-main/sub/a.txt", content: []byte("in")},
+		{name: "repo-main/other/b.txt", content: []byte("out")},
+		{name: ".gitattributes", content: []byte("*.md text")},
+	}
+	files, scope, err := indexArchiveEntries(entries, "sub/")
+	if err != nil {
+		t.Fatalf("indexArchiveEntries: %v", err)
+	}
+	if scope.selected != 1 {
+		t.Errorf("scope = %+v, want selected=1", scope)
+	}
+	if _, ok := files["repo-main/sub/a.txt"]; !ok {
+		t.Errorf("wrapper-form selection missing repo-main/sub/a.txt; keys = %v", keysOf(files))
+	}
+	if len(files) != 1 {
+		t.Errorf("subPath filter leaked entries: %v", keysOf(files))
+	}
+}
+
+func TestIndexArchiveEntries_SubPathMatchesStoredFormOfStrippedArchive(t *testing.T) {
+	// With stripping in effect the selection may also be written against
+	// the stored layout: the entry is selected and indexed under its
+	// wrapper-relative key.
+	entries := []archiveEntry{
+		{name: "repo-main/sub/a.txt", content: []byte("in")},
+		{name: "repo-main/other/b.txt", content: []byte("out")},
+	}
+	files, scope, err := indexArchiveEntries(entries, "repo-main/sub/")
+	if err != nil {
+		t.Fatalf("indexArchiveEntries: %v", err)
+	}
+	if scope.selected != 1 {
+		t.Errorf("scope = %+v, want selected=1", scope)
+	}
+	if _, ok := files["sub/a.txt"]; !ok {
+		t.Errorf("stored-form selection missing sub/a.txt; keys = %v", keysOf(files))
+	}
+	if len(files) != 1 {
+		t.Errorf("subPath filter leaked entries: %v", keysOf(files))
+	}
+}
+
+func TestIndexArchiveEntries_SubPathNoMatchSelectsNothing(t *testing.T) {
+	entries := []archiveEntry{
+		{name: "repo-main/sub/a.txt", content: []byte("in")},
+		{name: ".gitattributes", content: []byte("*.md text")},
+	}
+	files, scope, err := indexArchiveEntries(entries, "nope/")
+	if err != nil {
+		t.Fatalf("indexArchiveEntries: %v", err)
+	}
+	if scope.selected != 0 || len(files) != 0 {
+		t.Errorf("unmatched subPath selected %+v with keys %v", scope, keysOf(files))
+	}
+}
+
 func TestIndexArchiveEntries_FlatArchiveNotStripped(t *testing.T) {
 	// A wrapper-less flat archive (git-archive style): root-level files plus
 	// real subdirectories. Stripping the sole unanimous directory root would
