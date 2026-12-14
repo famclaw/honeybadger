@@ -740,23 +740,42 @@ func destinationAllowed(ip net.IP) bool {
 	return true
 }
 
-// validatedDialAddr resolves host, enforces the destination policy, and
-// returns the address to dial. The connection goes to the exact IP that
-// passed the check, so a DNS server that answers differently on a second
-// lookup (rebinding) cannot steer the connection at an internal address.
-// TLS continues to verify the original hostname: net/http sets ServerName
-// from the request URL, independently of the dial address.
-func validatedDialAddr(host, port string) (string, error) {
+// validatedDialAddrs resolves host, enforces the destination policy, and
+// returns every allowed address in resolution order. The connection goes to
+// an exact IP that passed the check, so a DNS server that answers differently
+// on a second lookup (rebinding) cannot steer the connection at an internal
+// address. TLS continues to verify the original hostname: net/http sets
+// ServerName from the request URL, independently of the dial address.
+func validatedDialAddrs(host, port string) ([]string, error) {
 	ips, err := net.LookupIP(host)
 	if err != nil {
-		return "", fmt.Errorf("tarball: resolving %s: %w", host, err)
+		return nil, fmt.Errorf("tarball: resolving %s: %w", host, err)
 	}
+	var addrs []string
 	for _, ip := range ips {
 		if destinationAllowed(ip) {
-			return net.JoinHostPort(ip.String(), port), nil
+			addrs = append(addrs, net.JoinHostPort(ip.String(), port))
 		}
 	}
-	return "", fmt.Errorf("tarball: destination %s resolves only to blocked internal addresses; set HONEYBADGER_TARBALL_ALLOWED_CIDRS to allow them explicitly", host)
+	if len(addrs) == 0 {
+		return nil, fmt.Errorf("tarball: destination %s resolves only to blocked internal addresses; set HONEYBADGER_TARBALL_ALLOWED_CIDRS to allow them explicitly", host)
+	}
+	return addrs, nil
+}
+
+// dialEach connects to the first address that accepts, falling back across
+// the rest — matching the standard dialer's behavior over multiple resolved
+// addresses while every dialed IP stays policy-validated.
+func dialEach(ctx context.Context, baseDial func(context.Context, string, string) (net.Conn, error), network string, addrs []string) (net.Conn, error) {
+	var lastErr error
+	for _, addr := range addrs {
+		conn, err := baseDial(ctx, network, addr)
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+	}
+	return nil, lastErr
 }
 
 // newTarballClient returns an HTTP client that enforces the destination
@@ -775,11 +794,11 @@ func newTarballClient() *http.Client {
 		if err != nil {
 			return nil, fmt.Errorf("tarball: invalid dial address %q: %w", addr, err)
 		}
-		dialAddr, err := validatedDialAddr(host, port)
+		addrs, err := validatedDialAddrs(host, port)
 		if err != nil {
 			return nil, err
 		}
-		return baseDial(ctx, network, dialAddr)
+		return dialEach(ctx, baseDial, network, addrs)
 	}
 	return &http.Client{Timeout: 30 * time.Second, Transport: tr}
 }

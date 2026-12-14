@@ -565,3 +565,49 @@ func TestUTF32BOMFileStaysBinary(t *testing.T) {
 		t.Errorf("archived UTF-32LE BOM file was transcoded as UTF-16 to %q, want binary skip", string(got))
 	}
 }
+
+func TestValidatedDialAddrsPolicy(t *testing.T) {
+	if _, err := validatedDialAddrs("127.0.0.1", "80"); err == nil || !strings.Contains(err.Error(), "blocked") {
+		t.Fatalf("expected blocked error by default, got %v", err)
+	}
+	t.Setenv("HONEYBADGER_TARBALL_ALLOWED_CIDRS", "127.0.0.1/32")
+	addrs, err := validatedDialAddrs("127.0.0.1", "80")
+	if err != nil {
+		t.Fatalf("validatedDialAddrs: %v", err)
+	}
+	if len(addrs) != 1 || addrs[0] != "127.0.0.1:80" {
+		t.Fatalf("addrs = %v, want [127.0.0.1:80]", addrs)
+	}
+}
+
+func TestDialEachFallsBackAcrossAddresses(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Skipf("cannot bind loopback: %v", err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			c.Close()
+		}
+	}()
+	_, port, err := net.SplitHostPort(ln.Addr().String())
+	if err != nil {
+		t.Fatalf("split listener address: %v", err)
+	}
+	dialer := &net.Dialer{Timeout: 2 * time.Second}
+	conn, err := dialEach(context.Background(), dialer.DialContext, "tcp",
+		[]string{"127.0.0.2:" + port, ln.Addr().String()})
+	if err != nil {
+		t.Fatalf("dialEach did not fall back to the reachable address: %v", err)
+	}
+	conn.Close()
+	if _, err := dialEach(context.Background(), dialer.DialContext, "tcp",
+		[]string{"127.0.0.2:" + port, "127.0.0.3:" + port}); err == nil {
+		t.Fatal("expected error when every address refuses the connection")
+	}
+}
