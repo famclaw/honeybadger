@@ -98,6 +98,7 @@ func TestNewAuditRecordCarriesProvenance(t *testing.T) {
 		"family", "family", "online", "docker",
 		"2026-10-12T10:00:00Z", 1234,
 		sourceDigest, rulesDigest, "/home/op/.honeybadger/rules", "operator-ignore-digest",
+		"target-ignore-digest",
 		"tool-manifest-digest", "tool-baseline-digest", "tool-hash-digest", "llm-identity-digest",
 		true,
 		1,
@@ -142,6 +143,9 @@ func TestNewAuditRecordCarriesProvenance(t *testing.T) {
 	if p.OperatorIgnoreDigest != "operator-ignore-digest" {
 		t.Errorf("operator_ignore_digest = %q, want the supplied digest", p.OperatorIgnoreDigest)
 	}
+	if p.TargetIgnoreDigest != "target-ignore-digest" {
+		t.Errorf("target_ignore_digest = %q, want the supplied digest", p.TargetIgnoreDigest)
+	}
 	if p.ToolManifestDigest != "tool-manifest-digest" {
 		t.Errorf("tool_manifest_digest = %q, want the supplied digest", p.ToolManifestDigest)
 	}
@@ -182,7 +186,7 @@ func TestNewAuditRecordCarriesProvenance(t *testing.T) {
 func TestNewAuditRecordNormalizesEmptyCVESeverity(t *testing.T) {
 	record := NewAuditRecord("PASS", "r", "", map[string]int{}, 0, "", false, "", false,
 		"family", "family", "online", "", "2026-10-12T10:00:00Z", 1,
-		"deadbeef", "cafebabe", "", "", "", "", "", "", false, 0, nil, nil, nil, nil)
+		"deadbeef", "cafebabe", "", "", "", "", "", "", "", false, 0, nil, nil, nil, nil)
 	if record.CVEMaxSeverity != "none" {
 		t.Errorf("cve_max_severity = %q, want none", record.CVEMaxSeverity)
 	}
@@ -206,7 +210,7 @@ func TestAuditRecordBackwardCompatible(t *testing.T) {
 
 	record := NewAuditRecord("WARN", "r", "", map[string]int{"low": 1}, 0, "", false, "", false,
 		"family", "family", "online", "", "2026-01-01T00:00:00Z", 42,
-		"deadbeef", "cafebabe", "", "", "", "", "", "", false, 0, nil, nil, nil, nil)
+		"deadbeef", "cafebabe", "", "", "", "", "", "", "", false, 0, nil, nil, nil, nil)
 	b, err := json.Marshal(record)
 	if err != nil {
 		t.Fatalf("marshal new record: %v", err)
@@ -280,7 +284,7 @@ func passRecordOpts(t *testing.T, path, sourceDigest, rulesDigest, paranoia stri
 		0, "", false, "", false,
 		paranoia, paranoia, tier, "none",
 		"2026-01-01T00:00:00Z", 42,
-		sourceDigest, rulesDigest, "", operatorIgnoreDigest, "", "", "", "", policyTrusted,
+		sourceDigest, rulesDigest, "", operatorIgnoreDigest, "", "", "", "", "", policyTrusted,
 		0, nil, nil, nil,
 		checks,
 	)
@@ -303,7 +307,7 @@ func passRecordToolDigests(t *testing.T, path, sourceDigest, rulesDigest, parano
 		0, "", false, "", false,
 		paranoia, paranoia, "offline", "none",
 		"2026-01-01T00:00:00Z", 42,
-		sourceDigest, rulesDigest, "", "",
+		sourceDigest, rulesDigest, "", "", "",
 		toolManifestDigest, toolBaselineDigest, "", "",
 		false,
 		0, nil, nil, nil,
@@ -324,10 +328,31 @@ func passRecordValueDigests(t *testing.T, path, sourceDigest, rulesDigest, paran
 		0, "", false, "", false,
 		paranoia, paranoia, "offline", "none",
 		"2026-01-01T00:00:00Z", 42,
-		sourceDigest, rulesDigest, "", "",
+		sourceDigest, rulesDigest, "", "", "",
 		"", "",
 		toolHashDigest, llmIdentityDigest,
 		false,
+		0, nil, nil, nil,
+		checks,
+	)
+	if err := WriteAudit(path, rec); err != nil {
+		t.Fatalf("WriteAudit: %v", err)
+	}
+	return rec
+}
+
+// passRecordTargetIgnore writes a PASS record with the target ignore digest
+// pinned and the target policy trusted — the only case in which a target
+// digest is non-empty — for the trust-fingerprint pinning cases.
+func passRecordTargetIgnore(t *testing.T, path, sourceDigest, rulesDigest, paranoia, targetIgnoreDigest string, checks map[string]string) *AuditRecord {
+	t.Helper()
+	rec := NewAuditRecord(
+		"PASS", "clean", "", map[string]int{},
+		0, "", false, "", false,
+		paranoia, paranoia, "offline", "none",
+		"2026-01-01T00:00:00Z", 42,
+		sourceDigest, rulesDigest, "", "", targetIgnoreDigest, "", "", "", "",
+		true,
 		0, nil, nil, nil,
 		checks,
 	)
@@ -373,7 +398,7 @@ func TestFindTrustedPass(t *testing.T) {
 					0, "", false, "", false,
 					paranoia, paranoia, "offline", "none",
 					"2026-01-01T00:00:00Z", 42,
-					srcDigest, rulesDig, "", "", "", "", "", "", false,
+					srcDigest, rulesDig, "", "", "", "", "", "", "", false,
 					0, nil, nil, nil,
 					map[string]string{"secrets": "ok"},
 				)
@@ -470,6 +495,38 @@ func TestFindTrustedPass(t *testing.T) {
 				passRecordWith(t, path, srcDigest, rulesDig, paranoia, false, map[string]string{"secrets": "ok"})
 			},
 			query:   TrustQuery{SourceDigest: srcDigest, RulesDigest: rulesDig, EffectiveParanoia: paranoia, OperatorIgnoreDigest: "digest-a"},
+			wantHit: false,
+		},
+		{
+			name: "target ignore digest mismatch does not anchor",
+			seed: func(t *testing.T, path string) {
+				passRecordTargetIgnore(t, path, srcDigest, rulesDig, paranoia, "target-a", map[string]string{"secrets": "ok"})
+			},
+			query:   TrustQuery{SourceDigest: srcDigest, RulesDigest: rulesDig, EffectiveParanoia: paranoia, PolicyTrusted: true, TargetIgnoreDigest: "target-b"},
+			wantHit: false,
+		},
+		{
+			name: "matching target ignore digest anchors trust",
+			seed: func(t *testing.T, path string) {
+				passRecordTargetIgnore(t, path, srcDigest, rulesDig, paranoia, "target-a", map[string]string{"secrets": "ok"})
+			},
+			query:   TrustQuery{SourceDigest: srcDigest, RulesDigest: rulesDig, EffectiveParanoia: paranoia, PolicyTrusted: true, TargetIgnoreDigest: "target-a"},
+			wantHit: true,
+		},
+		{
+			name: "trusted record without target digest cannot anchor a digest-pinned query",
+			seed: func(t *testing.T, path string) {
+				passRecordOpts(t, path, srcDigest, rulesDig, paranoia, true, "offline", "", map[string]string{"secrets": "ok"})
+			},
+			query:   TrustQuery{SourceDigest: srcDigest, RulesDigest: rulesDig, EffectiveParanoia: paranoia, PolicyTrusted: true, TargetIgnoreDigest: "target-a"},
+			wantHit: false,
+		},
+		{
+			name: "trusted record with target digest cannot anchor a query without one",
+			seed: func(t *testing.T, path string) {
+				passRecordTargetIgnore(t, path, srcDigest, rulesDig, paranoia, "target-a", map[string]string{"secrets": "ok"})
+			},
+			query:   TrustQuery{SourceDigest: srcDigest, RulesDigest: rulesDig, EffectiveParanoia: paranoia, PolicyTrusted: true},
 			wantHit: false,
 		},
 		{
@@ -705,7 +762,7 @@ func TestNewReuseReceipt(t *testing.T) {
 		LLMModel:       "llm-x",
 		LLMUsed:        true,
 	}
-	rec := NewReuseReceipt(trusted, "src", "rules", "/rules/dir", "family", "strict", "offline", "sandbox", "op-digest", "manifest-digest", "baseline-digest", "tool-hash-digest", "llm-identity-digest", false, "2026-01-02T00:00:00Z", 17)
+	rec := NewReuseReceipt(trusted, "src", "rules", "/rules/dir", "family", "strict", "offline", "sandbox", "op-digest", "target-digest", "manifest-digest", "baseline-digest", "tool-hash-digest", "llm-identity-digest", false, "2026-01-02T00:00:00Z", 17)
 	if !rec.AuditReused {
 		t.Error("reuse receipt not marked AuditReused")
 	}
@@ -744,7 +801,7 @@ func TestNewReuseReceipt(t *testing.T) {
 	// A prior record with nil finding counts must not produce a receipt
 	// with nil counts.
 	nilCounts := &AuditRecord{ScannedAt: "2026-01-01T00:00:00Z"}
-	nilReceipt := NewReuseReceipt(nilCounts, "src", "rules", "", "family", "family", "offline", "none", "", "", "", "", "", false, "2026-01-02T00:00:00Z", 0)
+	nilReceipt := NewReuseReceipt(nilCounts, "src", "rules", "", "family", "family", "offline", "none", "", "", "", "", "", "", false, "2026-01-02T00:00:00Z", 0)
 	if nilReceipt.FindingCounts == nil {
 		t.Error("receipt with nil prior counts has nil finding_counts, want empty map")
 	}
@@ -755,6 +812,9 @@ func TestNewReuseReceipt(t *testing.T) {
 	}
 	if rec.Provenance.OperatorIgnoreDigest != "op-digest" {
 		t.Errorf("reuse receipt operator_ignore_digest = %q, want op-digest", rec.Provenance.OperatorIgnoreDigest)
+	}
+	if rec.Provenance.TargetIgnoreDigest != "target-digest" {
+		t.Errorf("reuse receipt target_ignore_digest = %q, want target-digest", rec.Provenance.TargetIgnoreDigest)
 	}
 	// The receipt must also pin the tool manifest/baseline digests, so a
 	// later invocation queries the same fingerprint fields.
@@ -780,7 +840,7 @@ func TestNewReuseReceipt(t *testing.T) {
 	if err := WriteAudit(path, rec); err != nil {
 		t.Fatalf("WriteAudit: %v", err)
 	}
-	got, err := FindTrustedPass(path, TrustQuery{SourceDigest: "src", RulesDigest: "rules", EffectiveParanoia: "family", OperatorIgnoreDigest: "op-digest", ToolManifestDigest: "manifest-digest", ToolBaselineDigest: "baseline-digest", ToolHashDigest: "tool-hash-digest", LLMIdentityDigest: "llm-identity-digest"})
+	got, err := FindTrustedPass(path, TrustQuery{SourceDigest: "src", RulesDigest: "rules", EffectiveParanoia: "family", OperatorIgnoreDigest: "op-digest", TargetIgnoreDigest: "target-digest", ToolManifestDigest: "manifest-digest", ToolBaselineDigest: "baseline-digest", ToolHashDigest: "tool-hash-digest", LLMIdentityDigest: "llm-identity-digest"})
 	if err != nil {
 		t.Fatalf("FindTrustedPass: %v", err)
 	}

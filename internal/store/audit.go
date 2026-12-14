@@ -46,6 +46,15 @@ type Provenance struct {
 	// its digest keeps a PASS recorded under one operator policy from
 	// authorizing an invocation under a different one (or under none).
 	OperatorIgnoreDigest string `json:"operator_ignore_digest,omitempty"`
+	// TargetIgnoreDigest is the SHA256 of the target-authored
+	// .honeybadgerignore content in effect when this record was written
+	// (empty when no target policy was in effect — no file was found, or
+	// the file was not trusted). Target suppressions change which findings
+	// a PASS attests to, and a local --path scan can leave the repo-root
+	// file outside the walked subtree, so the source digest does not cover
+	// it: pinning its digest keeps a PASS recorded under one target policy
+	// from authorizing an invocation under a different one.
+	TargetIgnoreDigest string `json:"target_ignore_digest,omitempty"`
 	// ToolManifestDigest is the SHA256 of the operator-supplied
 	// --tool-manifest content in effect when this record was written
 	// (empty when none was supplied). The manifest decides which MCP tool
@@ -143,7 +152,7 @@ func NewAuditRecord(
 	attested bool, llmModel string, llmUsed bool,
 	paranoia, effectiveParanoia, tier, sandbox string,
 	scannedAt string, durationMS int64,
-	sourceDigest, rulesDigest, rulesDir, operatorIgnoreDigest string,
+	sourceDigest, rulesDigest, rulesDir, operatorIgnoreDigest, targetIgnoreDigest string,
 	toolManifestDigest, toolBaselineDigest, toolHashDigest, llmIdentityDigest string,
 	policyTrusted bool,
 	suppressedCount int,
@@ -180,6 +189,7 @@ func NewAuditRecord(
 			RulesDir:             rulesDir,
 			PolicyTrusted:        policyTrusted,
 			OperatorIgnoreDigest: operatorIgnoreDigest,
+			TargetIgnoreDigest:   targetIgnoreDigest,
 			ToolManifestDigest:   toolManifestDigest,
 			ToolBaselineDigest:   toolBaselineDigest,
 			ToolHashDigest:       toolHashDigest,
@@ -242,6 +252,12 @@ type TrustQuery struct {
 	// supplied). Only a record written under the same operator
 	// suppression policy can anchor trust.
 	OperatorIgnoreDigest string
+	// TargetIgnoreDigest is the SHA256 of the target-authored
+	// .honeybadgerignore content in effect for this invocation (empty
+	// when no target policy is trusted or none was supplied). Target
+	// suppressions change which findings a PASS attests to, so only a
+	// record written under the same target policy can anchor trust.
+	TargetIgnoreDigest string
 	// ToolManifestDigest is the SHA256 of the operator --tool-manifest
 	// content in effect for this invocation (empty when none was
 	// supplied). The manifest changes which MCP tool definitions the
@@ -275,9 +291,9 @@ type TrustQuery struct {
 // PASS for sourceDigest under the queried policy, or nil when no such record
 // exists. A record anchors trust only when it is a complete PASS for the
 // exact same source content and policy: verdict PASS, matching provenance
-// digests and trust decision (including the operator ignore-file, tool
-// manifest/baseline, tool-hash and LLM identity digests), a tier that covers
-// the checks this invocation would run, no failed check,
+// digests and trust decision (including the operator and target ignore-file,
+// tool manifest/baseline, tool-hash and LLM identity digests), a tier that
+// covers the checks this invocation would run, no failed check,
 // and every expected check present and completed. A missing or
 // unreadable audit file yields (nil, nil)/(nil, err) — never trust — so the
 // caller falls through to a full scan. Malformed and over-long lines are
@@ -388,6 +404,7 @@ func FindTrustedPass(path string, q TrustQuery) (*AuditRecord, error) {
 			rec.Provenance.RulesDigest != q.RulesDigest ||
 			rec.Provenance.PolicyTrusted != q.PolicyTrusted ||
 			rec.Provenance.OperatorIgnoreDigest != q.OperatorIgnoreDigest ||
+			rec.Provenance.TargetIgnoreDigest != q.TargetIgnoreDigest ||
 			rec.Provenance.ToolManifestDigest != q.ToolManifestDigest ||
 			rec.Provenance.ToolBaselineDigest != q.ToolBaselineDigest ||
 			rec.Provenance.ToolHashDigest != q.ToolHashDigest ||
@@ -442,7 +459,7 @@ func FindTrustedPass(path string, q TrustQuery) (*AuditRecord, error) {
 // prior record, invocation-descriptive fields describe this run. Checks
 // stays {"audit_reuse":"ok"} so the receipt cannot impersonate a full scan
 // for a later invocation's expected-check query.
-func NewReuseReceipt(trusted *AuditRecord, sourceDigest, rulesDigest, rulesDir, effectiveParanoia, paranoia, tier, sandbox, operatorIgnoreDigest, toolManifestDigest, toolBaselineDigest, toolHashDigest, llmIdentityDigest string, policyTrusted bool, scannedAt string, durationMS int64) *AuditRecord {
+func NewReuseReceipt(trusted *AuditRecord, sourceDigest, rulesDigest, rulesDir, effectiveParanoia, paranoia, tier, sandbox, operatorIgnoreDigest, targetIgnoreDigest, toolManifestDigest, toolBaselineDigest, toolHashDigest, llmIdentityDigest string, policyTrusted bool, scannedAt string, durationMS int64) *AuditRecord {
 	findingCounts := trusted.FindingCounts
 	if findingCounts == nil {
 		findingCounts = map[string]int{}
@@ -471,6 +488,7 @@ func NewReuseReceipt(trusted *AuditRecord, sourceDigest, rulesDigest, rulesDir, 
 			RulesDir:             rulesDir,
 			PolicyTrusted:        policyTrusted,
 			OperatorIgnoreDigest: operatorIgnoreDigest,
+			TargetIgnoreDigest:   targetIgnoreDigest,
 			ToolManifestDigest:   toolManifestDigest,
 			ToolBaselineDigest:   toolBaselineDigest,
 			ToolHashDigest:       toolHashDigest,

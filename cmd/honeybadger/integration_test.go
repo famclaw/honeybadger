@@ -463,6 +463,86 @@ func TestCLI_OperatorIgnoreFilePinsTrust(t *testing.T) {
 	}
 }
 
+// Regression: a trusted target-authored .honeybadgerignore is part of the
+// audit trust fingerprint. A local --path scan walks only the subtree, so
+// the repo-root ignore file is applied from disk but is invisible to the
+// source digest: without pinning, editing it between runs would let a stale
+// PASS authorize an invocation under a different target suppression policy.
+func TestCLI_TargetIgnoreFilePinsTrust(t *testing.T) {
+	dir := t.TempDir()
+	sub := filepath.Join(dir, "sub")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sub, "note.txt"), []byte("nothing to see here\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ignorePath := filepath.Join(dir, ".honeybadgerignore")
+	ignoreContent := "SECRET_IN_CODE\n"
+	if err := os.WriteFile(ignorePath, []byte(ignoreContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(t.TempDir(), "audit.jsonl")
+
+	// Run 1: full scan of the subtree under the trusted target policy
+	// records a pinned PASS. The source digest covers only the walked
+	// subtree (files keyed sub/...), so the value --installed-sha compares
+	// against is read back from the record instead of precomputed.
+	cmd1 := exec.Command(testBinary, "scan", dir,
+		"--path", "sub",
+		"--trust-target-ignore",
+		"--db", dbPath,
+		"--paranoia", "family", "--format", "ndjson", "--offline")
+	out1, _ := cmd1.CombinedOutput()
+	if verdict, _ := findResultEvent(t, out1)["verdict"].(string); verdict != "PASS" {
+		t.Fatalf("run1 verdict = %q, want PASS\n%s", verdict, out1)
+	}
+	prov, _ := readLastAuditRecord(t, dbPath)["provenance"].(map[string]any)
+	installedSHA, _ := prov["source_digest"].(string)
+	if installedSHA == "" {
+		t.Fatalf("run1 record carries no source digest\n%s", out1)
+	}
+
+	// Run 2: same source digest but the repo-root ignore file was edited
+	// => trust must not fire; the full scan runs (clean subtree still
+	// PASSes, without reuse).
+	edited := "SECRET_IN_CODE\nEXFIL_IN_PROMPT\n"
+	if err := os.WriteFile(ignorePath, []byte(edited), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cmd2 := exec.Command(testBinary, "scan", dir,
+		"--path", "sub",
+		"--trust-target-ignore",
+		"--db", dbPath,
+		"--installed-sha", installedSHA,
+		"--paranoia", "family", "--format", "ndjson", "--offline")
+	out2, _ := cmd2.CombinedOutput()
+	result2 := findResultEvent(t, out2)
+	if reasoning, _ := result2["reasoning"].(string); strings.Contains(reasoning, "trusted prior PASS record") {
+		t.Errorf("PASS reused across an edited target ignore file: %q\n%s", reasoning, out2)
+	}
+
+	// Run 3: original ignore file content restored => trust fires and
+	// reuse is cited.
+	if err := os.WriteFile(ignorePath, []byte(ignoreContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cmd3 := exec.Command(testBinary, "scan", dir,
+		"--path", "sub",
+		"--trust-target-ignore",
+		"--db", dbPath,
+		"--installed-sha", installedSHA,
+		"--paranoia", "family", "--format", "ndjson", "--offline")
+	out3, _ := cmd3.CombinedOutput()
+	result3 := findResultEvent(t, out3)
+	if reasoning, _ := result3["reasoning"].(string); !strings.Contains(reasoning, "trusted prior PASS record") {
+		t.Errorf("same target policy did not anchor reuse: %q\n%s", reasoning, out3)
+	}
+	if exit := cmd3.ProcessState.ExitCode(); exit != 0 {
+		t.Errorf("reuse exit = %d, want 0\n%s", exit, out3)
+	}
+}
+
 // Regression: the operator --tool-manifest and --tool-baseline are part of
 // the audit trust fingerprint. They change what the mcptool scanner
 // analyzes (which tool definitions are checked, which removed tools count

@@ -366,6 +366,22 @@ func run(cfg runConfig) (int, error) {
 	if cfg.LLMEndpoint != "" {
 		llmIdentityDigest = valueDigest(cfg.LLMEndpoint + "\x00" + cfg.LLMModel)
 	}
+	// The target-authored .honeybadgerignore content is resolved from the
+	// fetched repo, with a filesystem fallback for local-path scans so the
+	// target policy is not silently skipped when it was not captured in
+	// repo.Files. When the target policy is trusted, its content decides
+	// which findings are suppressed and therefore which findings a PASS
+	// attests to — and a local --path scan can leave the repo-root file
+	// outside the walked subtree, so the source digest does not cover it.
+	// Pin its digest into the trust fingerprint (only when trusted: an
+	// untrusted file never affects the verdict) so a PASS recorded under
+	// one target policy cannot authorize an invocation under a different
+	// one.
+	targetIgnoreContent := resolveTargetIgnoreContent(repo)
+	targetIgnoreDigest := ""
+	if trustTargetIgnore {
+		targetIgnoreDigest = valueDigest(string(targetIgnoreContent))
+	}
 	expectedChecks := engine.BuildScannerNames(scanOpts)
 	if llmRequested {
 		expectedChecks = append(expectedChecks, "llm")
@@ -378,9 +394,9 @@ func run(cfg runConfig) (int, error) {
 	// shortcut fires only when the audit DB holds a complete PASS record
 	// for this exact source content under the same policy (paranoia +
 	// rules digest + trust decision + network tier + operator ignore-file
-	// digest + tool manifest/baseline digests + tool hash digest + LLM
-	// identity digest + expected check coverage + a fetch with zero
-	// coverage warnings).
+	// digest + target ignore-file digest + tool manifest/baseline digests
+	// + tool hash digest + LLM identity digest + expected check coverage
+	// + a fetch with zero coverage warnings).
 	// Without a trusted record the full scan runs — fail-closed.
 	if cfg.InstalledSHA != "" && !cfg.Force && iodErr == nil && tmdErr == nil && tbdErr == nil {
 		// The current fetch's coverage state joins the trust decision:
@@ -399,6 +415,7 @@ func run(cfg runConfig) (int, error) {
 				PolicyTrusted:        trustTargetIgnore,
 				Tier:                 tier,
 				OperatorIgnoreDigest: operatorIgnoreDigest,
+				TargetIgnoreDigest:   targetIgnoreDigest,
 				ToolManifestDigest:   toolManifestDigest,
 				ToolBaselineDigest:   toolBaselineDigest,
 				ToolHashDigest:       toolHashDigest,
@@ -413,7 +430,7 @@ func run(cfg runConfig) (int, error) {
 				// event: a consumer gating on parsed result events must
 				// never see an unqualified PASS for an invocation that
 				// could not leave a receipt in the audit DB.
-				receipt := store.NewReuseReceipt(trusted, archiveHash, rulesDigest, cfg.RulesDir, effectiveParanoia, string(paranoia), tier, sandboxType, operatorIgnoreDigest, toolManifestDigest, toolBaselineDigest, toolHashDigest, llmIdentityDigest, trustTargetIgnore, time.Now().UTC().Format(time.RFC3339), time.Since(start).Milliseconds())
+				receipt := store.NewReuseReceipt(trusted, archiveHash, rulesDigest, cfg.RulesDir, effectiveParanoia, string(paranoia), tier, sandboxType, operatorIgnoreDigest, targetIgnoreDigest, toolManifestDigest, toolBaselineDigest, toolHashDigest, llmIdentityDigest, trustTargetIgnore, time.Now().UTC().Format(time.RFC3339), time.Since(start).Milliseconds())
 				if err := store.WriteAudit(cfg.DBPath, receipt); err != nil {
 					fmt.Fprintf(os.Stderr, "warning: audit write failed: %v\n", err)
 					return 1, nil
@@ -472,16 +489,11 @@ func run(cfg runConfig) (int, error) {
 	// 7b. Apply .honeybadgerignore suppression before emitting.
 	var suppressedCount int
 
-	// Load suppression policy.
-	// The target .honeybadgerignore content is resolved from the fetched repo,
-	// with a filesystem fallback for local-path scans so the target policy is
-	// not silently skipped when it was not captured in repo.Files.
-	targetIgnoreContent := resolveTargetIgnoreContent(repo)
-
-	// Load policy with either content from repo or fall back to filesystem.
-	// Only the operator-supplied --ignore-file can make this fatal; a malformed
-	// target .honeybadgerignore is untrusted by default and degrades to the
-	// warning below instead of aborting.
+	// Load the suppression policy with the target content resolved above
+	// (before the trust shortcut, which pins its digest into the audit
+	// fingerprint). Only the operator-supplied --ignore-file can make this
+	// fatal; a malformed target .honeybadgerignore is untrusted by default
+	// and degrades to the warning below instead of aborting.
 	policy, err := ignore.LoadPolicyFromContent(targetIgnoreContent, cfg.IgnoreFile, trustTargetIgnore)
 	if err != nil {
 		return 1, ignorePolicyLoadError(cfg.IgnoreFile, err)
@@ -654,6 +666,7 @@ func run(cfg runConfig) (int, error) {
 			rulesDigest,
 			cfg.RulesDir,
 			operatorIgnoreDigest,
+			targetIgnoreDigest,
 			toolManifestDigest,
 			toolBaselineDigest,
 			toolHashDigest,
