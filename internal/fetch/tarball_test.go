@@ -12,7 +12,7 @@ import (
 	"testing"
 )
 
-func TestCommonRoot(t *testing.T) {
+func TestDominantRoot(t *testing.T) {
 	tests := []struct {
 		name  string
 		names []string
@@ -21,15 +21,16 @@ func TestCommonRoot(t *testing.T) {
 		{"empty", nil, ""},
 		{"single file at root", []string{"main.go"}, ""},
 		{"single root stripped", []string{"dir/a.txt", "dir/sub/b.txt"}, "dir/"},
-		{"multi root kept", []string{"a/one.txt", "b/two.txt"}, ""},
-		{"mixed depth kept", []string{"dir/a.txt", "other.txt"}, ""},
+		{"multi root tie kept", []string{"a/one.txt", "b/two.txt"}, ""},
+		{"stray root entry does not veto", []string{"repo-main/a.txt", "repo-main/b.txt", ".gitattributes"}, "repo-main/"},
+		{"plurality root stripped", []string{"a/one.txt", "a/two.txt", "b/three.txt"}, "a/"},
 		{"dotdot root not stripped", []string{"../a.txt", "../b.txt"}, ""},
 		{"dot root not stripped", []string{"./a.txt", "./b.txt"}, ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := commonRoot(tt.names); got != tt.want {
-				t.Errorf("commonRoot(%q) = %q, want %q", tt.names, got, tt.want)
+			if got := dominantRoot(tt.names); got != tt.want {
+				t.Errorf("dominantRoot(%q) = %q, want %q", tt.names, got, tt.want)
 			}
 		})
 	}
@@ -40,7 +41,7 @@ func TestIndexArchiveEntries_CommonRootStripped(t *testing.T) {
 		{name: "repo-main/README.md", content: []byte("hello")},
 		{name: "repo-main/src/app.go", content: []byte("package app")},
 	}
-	files, err := indexArchiveEntries(entries, "")
+	files, _, err := indexArchiveEntries(entries, "")
 	if err != nil {
 		t.Fatalf("indexArchiveEntries: %v", err)
 	}
@@ -59,7 +60,7 @@ func TestIndexArchiveEntries_MultiRootNoCollapse(t *testing.T) {
 		{name: "alpha/f.txt", content: []byte("alpha content")},
 		{name: "beta/f.txt", content: []byte("beta content")},
 	}
-	files, err := indexArchiveEntries(entries, "")
+	files, _, err := indexArchiveEntries(entries, "")
 	if err != nil {
 		t.Fatalf("indexArchiveEntries: %v", err)
 	}
@@ -76,7 +77,7 @@ func TestIndexArchiveEntries_CollisionDifferentContentRejected(t *testing.T) {
 		{name: "same/f.txt", content: []byte("first")},
 		{name: "same/f.txt", content: []byte("second")},
 	}
-	if _, err := indexArchiveEntries(entries, ""); err == nil {
+	if _, _, err := indexArchiveEntries(entries, ""); err == nil {
 		t.Fatal("collision with different content was accepted; want hard error")
 	}
 }
@@ -86,7 +87,7 @@ func TestIndexArchiveEntries_IdenticalDuplicateDeduplicated(t *testing.T) {
 		{name: "same/f.txt", content: []byte("identical")},
 		{name: "same/f.txt", content: []byte("identical")},
 	}
-	files, err := indexArchiveEntries(entries, "")
+	files, _, err := indexArchiveEntries(entries, "")
 	if err != nil {
 		t.Fatalf("identical duplicates must deduplicate, got error: %v", err)
 	}
@@ -100,7 +101,7 @@ func TestIndexArchiveEntries_SubPathFilter(t *testing.T) {
 		{name: "repo-main/sub/a.txt", content: []byte("in")},
 		{name: "repo-main/other/b.txt", content: []byte("out")},
 	}
-	files, err := indexArchiveEntries(entries, "sub/")
+	files, _, err := indexArchiveEntries(entries, "sub/")
 	if err != nil {
 		t.Fatalf("indexArchiveEntries: %v", err)
 	}
@@ -117,14 +118,59 @@ func TestIndexArchiveEntries_DotPrefixedNormalized(t *testing.T) {
 		{name: "./dir/a.txt", content: []byte("a")},
 		{name: "./dir/b.txt", content: []byte("b")},
 	}
-	files, err := indexArchiveEntries(entries, "")
+	files, _, err := indexArchiveEntries(entries, "")
 	if err != nil {
 		t.Fatalf("indexArchiveEntries: %v", err)
 	}
-	// "./" is normalized away, then the verified common root "dir/" is
-	// stripped exactly as for a non-prefixed single-root archive.
+	// "./" is normalized away, then the dominant root "dir/" is stripped
+	// exactly as for a non-prefixed single-root archive.
 	if _, ok := files["a.txt"]; !ok {
 		t.Errorf("./ prefix not normalized; keys = %v", keysOf(files))
+	}
+}
+
+func TestIndexArchiveEntries_StrayRootEntryKeepsDominantStripping(t *testing.T) {
+	// A stray root-level entry (mixed-layout archive) must not disable
+	// stripping for the dominant root, nor lose its own stored path.
+	entries := []archiveEntry{
+		{name: "repo-main/README.md", content: []byte("hello")},
+		{name: "repo-main/src/app.go", content: []byte("package app")},
+		{name: ".gitattributes", content: []byte("*.md text")},
+	}
+	files, scope, err := indexArchiveEntries(entries, "")
+	if err != nil {
+		t.Fatalf("indexArchiveEntries: %v", err)
+	}
+	if _, ok := files["README.md"]; !ok {
+		t.Errorf("dominant root not stripped; keys = %v", keysOf(files))
+	}
+	if _, ok := files["src/app.go"]; !ok {
+		t.Errorf("nested path not stripped; keys = %v", keysOf(files))
+	}
+	if _, ok := files[".gitattributes"]; !ok {
+		t.Errorf("stray root entry lost; keys = %v", keysOf(files))
+	}
+	if scope.selected != 3 || scope.entries != 3 {
+		t.Errorf("scope = %+v, want selected=3 entries=3", scope)
+	}
+}
+
+func TestIndexArchiveEntries_BinaryOnlyCountsAsSelected(t *testing.T) {
+	// Binary entries are out of scan scope but the selection still covered
+	// them, so Fetch must not report an empty-archive coverage warning.
+	entries := []archiveEntry{
+		{name: "repo-main/logo.png", content: []byte("PNG-ish")},
+		{name: "repo-main/icon.woff", content: []byte{0x00, 0x01, 0x02}},
+	}
+	files, scope, err := indexArchiveEntries(entries, "")
+	if err != nil {
+		t.Fatalf("indexArchiveEntries: %v", err)
+	}
+	if len(files) != 0 {
+		t.Errorf("binary entries must be out of scan scope; keys = %v", keysOf(files))
+	}
+	if scope.selected != 2 || scope.entries != 2 {
+		t.Errorf("scope = %+v, want selected=2 entries=2", scope)
 	}
 }
 
@@ -225,7 +271,7 @@ func patchZipMethodToUnsupported(t *testing.T, data []byte) []byte {
 func TestExtractZip_UnopenableEntryYieldsCoverageWarning(t *testing.T) {
 	raw := patchZipMethodToUnsupported(t, buildStoredZip(t, "secret-keys.txt", "AKIA-ish content"))
 
-	files, warnings, err := extractZip(raw, "")
+	files, _, warnings, err := extractZip(raw, "")
 	if err != nil {
 		t.Fatalf("extractZip: %v", err)
 	}
@@ -257,7 +303,7 @@ func TestExtractZip_HealthyArchiveNoWarnings(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	files, warnings, err := extractZip(buf.Bytes(), "")
+	files, _, warnings, err := extractZip(buf.Bytes(), "")
 	if err != nil {
 		t.Fatalf("extractZip: %v", err)
 	}
@@ -269,11 +315,14 @@ func TestExtractZip_HealthyArchiveNoWarnings(t *testing.T) {
 	}
 }
 
-// An archive that yields no in-scope files (empty archive, or SubPath that
-// matches no entry) must not let the scan run over nothing and PASS: Fetch
-// has to report a coverage-incomplete warning so the verdict is degraded.
+// An archive whose selection covered no entry (empty archive, or SubPath
+// that matches no entry) must not let the scan run over nothing and PASS:
+// Fetch has to report a coverage-incomplete warning so the verdict is
+// degraded. An archive of legitimately binary assets is NOT an empty
+// selection and must not warn.
 func TestFetch_EmptyScopeYieldsCoverageWarning(t *testing.T) {
 	healthy := buildStoredZip(t, "repo-main/readme.txt", "hello")
+	binary := buildStoredZip(t, "repo-main/logo.png", "fake-png-bytes")
 
 	var emptyBuf bytes.Buffer
 	zw := zip.NewWriter(&emptyBuf)
@@ -288,6 +337,8 @@ func TestFetch_EmptyScopeYieldsCoverageWarning(t *testing.T) {
 			w.Write(empty)
 		case "/healthy.zip":
 			w.Write(healthy)
+		case "/binary.zip":
+			w.Write(binary)
 		default:
 			http.NotFound(w, r)
 		}
@@ -303,6 +354,7 @@ func TestFetch_EmptyScopeYieldsCoverageWarning(t *testing.T) {
 		{"subpath matches nothing", srv.URL + "/healthy.zip", "nomatch/", true},
 		{"empty archive", srv.URL + "/empty.zip", "", true},
 		{"healthy archive", srv.URL + "/healthy.zip", "", false},
+		{"binary-only archive", srv.URL + "/binary.zip", "", false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

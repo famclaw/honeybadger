@@ -42,30 +42,40 @@ func (t *TarballFetcher) Fetch(ctx context.Context, url string, opts FetchOption
 	}
 
 	var files map[string][]byte
+	var scope archiveScope
 	var coverage []CoverageWarning
 
 	if strings.HasSuffix(url, ".zip") {
-		files, coverage, err = extractZip(data, opts.SubPath)
+		files, scope, coverage, err = extractZip(data, opts.SubPath)
 		if err != nil {
 			return nil, fmt.Errorf("tarball: extracting zip: %w", err)
 		}
 	} else {
 		// Assume .tar.gz / .tgz
-		files, err = extractTarGz(data, opts.SubPath)
+		files, scope, err = extractTarGz(data, opts.SubPath)
 		if err != nil {
 			return nil, fmt.Errorf("tarball: extracting tar.gz: %w", err)
 		}
 	}
 
-	// An archive that yields no in-scope files must not earn an unqualified
-	// PASS: the scan would run over nothing. Fail closed with a coverage
-	// warning (empty archive, or SubPath matched no entry).
-	if len(files) == 0 {
+	// An archive whose selection covered no entry must not earn an
+	// unqualified PASS: the scan would run over nothing. Fail closed with a
+	// coverage warning — but only for a genuinely empty selection. Entries
+	// that exist and are legitimately out of scan scope (binary assets such
+	// as .png/.woff) are not a coverage gap and must not degrade the verdict.
+	if scope.selected == 0 {
+		message := "Archive yielded no in-scope files to scan"
+		switch {
+		case scope.entries == 0:
+			message = "Archive contained no file entries to scan (empty archive)"
+		case opts.SubPath != "":
+			message = fmt.Sprintf("SubPath %q matched no entry in the archive", opts.SubPath)
+		}
 		coverage = append(coverage, CoverageWarning{
 			Type:     "coverage-incomplete",
 			Severity: "MEDIUM",
 			Check:    "archive-empty",
-			Message:  "Archive yielded no in-scope files to scan (empty archive or SubPath matched no entry)",
+			Message:  message,
 		})
 	}
 
@@ -210,11 +220,19 @@ type archiveEntry struct {
 	content []byte
 }
 
+// archiveScope records how many entries an archive selection covered, so
+// Fetch can fail closed on a genuinely empty selection without warning on
+// archives whose entries are all legitimately out of scan scope (binary).
+type archiveScope struct {
+	entries  int // regular-file entries present in the archive
+	selected int // entries covered by the SubPath selection, before binary filtering
+}
+
 // extractTarGz extracts a .tar.gz archive into the files map.
-func extractTarGz(data []byte, subPath string) (map[string][]byte, error) {
+func extractTarGz(data []byte, subPath string) (map[string][]byte, archiveScope, error) {
 	gzr, err := gzip.NewReader(bytes.NewReader(data))
 	if err != nil {
-		return nil, fmt.Errorf("creating gzip reader: %w", err)
+		return nil, archiveScope{}, fmt.Errorf("creating gzip reader: %w", err)
 	}
 	defer gzr.Close()
 
@@ -226,7 +244,7 @@ func extractTarGz(data []byte, subPath string) (map[string][]byte, error) {
 			break
 		}
 		if err != nil {
-			return nil, fmt.Errorf("reading tar entry: %w", err)
+			return nil, archiveScope{}, fmt.Errorf("reading tar entry: %w", err)
 		}
 
 		if hdr.Typeflag != tar.TypeReg {
@@ -235,26 +253,26 @@ func extractTarGz(data []byte, subPath string) (map[string][]byte, error) {
 
 		content, err := io.ReadAll(tr)
 		if err != nil {
-			return nil, fmt.Errorf("reading file %s: %w", hdr.Name, err)
+			return nil, archiveScope{}, fmt.Errorf("reading file %s: %w", hdr.Name, err)
 		}
 		entries = append(entries, archiveEntry{name: hdr.Name, content: content})
 	}
 
-	files, err := indexArchiveEntries(entries, subPath)
+	files, scope, err := indexArchiveEntries(entries, subPath)
 	if err != nil {
-		return nil, fmt.Errorf("tar.gz: %w", err)
+		return nil, archiveScope{}, fmt.Errorf("tar.gz: %w", err)
 	}
-	return files, nil
+	return files, scope, nil
 }
 
 // extractZip extracts a .zip archive into the files map. Entries that cannot
 // be opened or read are reported as coverage warnings (the scan must not PASS
 // while an in-scope entry went unscanned); readable entries are indexed with
 // indexArchiveEntries.
-func extractZip(data []byte, subPath string) (map[string][]byte, []CoverageWarning, error) {
+func extractZip(data []byte, subPath string) (map[string][]byte, archiveScope, []CoverageWarning, error) {
 	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
 	if err != nil {
-		return nil, nil, fmt.Errorf("creating zip reader: %w", err)
+		return nil, archiveScope{}, nil, fmt.Errorf("creating zip reader: %w", err)
 	}
 
 	var entries []archiveEntry
@@ -290,48 +308,62 @@ func extractZip(data []byte, subPath string) (map[string][]byte, []CoverageWarni
 		entries = append(entries, archiveEntry{name: f.Name, content: content})
 	}
 
-	files, err := indexArchiveEntries(entries, subPath)
+	files, scope, err := indexArchiveEntries(entries, subPath)
 	if err != nil {
-		return nil, warnings, err
+		return nil, archiveScope{}, warnings, err
 	}
-	return files, warnings, nil
+	return files, scope, warnings, nil
 }
 
-// commonRoot returns the shared top-level directory prefix ("dir/") when
-// every entry lives under the same first path component, and "" otherwise.
-// Stripping only a verified common root keeps multi-root archives from
-// collapsing distinct files onto one map key.
-func commonRoot(names []string) string {
-	if len(names) == 0 {
-		return ""
+// dominantRoot returns the top-level directory prefix ("dir/") held by a
+// strict plurality of entries, or "" when no single root dominates. Ties and
+// multi-root archives strip nothing, keeping distinct files distinct. Entries
+// without a top-level directory (stray root-level files such as
+// .gitattributes) do not vote and keep their stored paths, so a single stray
+// entry no longer disables stripping for the whole archive.
+func dominantRoot(names []string) string {
+	counts := make(map[string]int)
+	for _, n := range names {
+		first, rest, ok := strings.Cut(n, "/")
+		if !ok || first == "" || first == "." || first == ".." || rest == "" {
+			continue
+		}
+		counts[first]++
 	}
-	first, rest, ok := strings.Cut(names[0], "/")
-	if !ok || first == "" || first == "." || first == ".." || rest == "" {
-		return ""
-	}
-	for _, n := range names[1:] {
-		if !strings.HasPrefix(n, first+"/") {
-			return ""
+	best := ""
+	bestCount := 0
+	leaders := 0
+	for root, c := range counts {
+		switch {
+		case c > bestCount:
+			best, bestCount, leaders = root, c, 1
+		case c == bestCount:
+			leaders++
 		}
 	}
-	return first + "/"
+	if leaders != 1 || bestCount == 0 {
+		return ""
+	}
+	return best + "/"
 }
 
 // indexArchiveEntries maps archive entries to repo-relative paths.
 //
-// A leading "./" is normalized away, then only a verified common root is
-// stripped: when every entry lives under the same top-level directory, that
-// prefix is removed (the usual "<repo>-<ref>/" archive layout). Otherwise
-// paths are kept as stored, so distinct files in a multi-root archive stay
-// distinct instead of collapsing to one key. Entries that map to the same
+// A leading "./" is normalized away, then the dominant root is stripped per
+// entry: when a single top-level directory holds a strict plurality of the
+// entries (the usual "<repo>-<ref>/" archive layout), that prefix is removed
+// from every entry carrying it, while stray root-level entries keep their
+// stored paths. Ties and multi-root archives strip nothing, so distinct
+// files never collapse onto one map key. Entries that map to the same
 // relative path are rejected unless their content is byte-identical, so no
 // scanned content can be silently dropped.
-func indexArchiveEntries(entries []archiveEntry, subPath string) (map[string][]byte, error) {
+func indexArchiveEntries(entries []archiveEntry, subPath string) (map[string][]byte, archiveScope, error) {
 	names := make([]string, len(entries))
 	for i, e := range entries {
 		names[i] = strings.TrimPrefix(e.name, "./")
 	}
-	root := commonRoot(names)
+	root := dominantRoot(names)
+	scope := archiveScope{entries: len(entries)}
 
 	files := make(map[string][]byte, len(entries))
 	for i, e := range entries {
@@ -339,10 +371,14 @@ func indexArchiveEntries(entries []archiveEntry, subPath string) (map[string][]b
 		if path == "" {
 			continue
 		}
-		if isBinaryExtension(path) {
+		if subPath != "" && !strings.HasPrefix(path, subPath) {
 			continue
 		}
-		if subPath != "" && !strings.HasPrefix(path, subPath) {
+		// The selection covers this entry even when its content is binary;
+		// binary assets are legitimately out of scan scope and must not be
+		// mistaken for an empty selection.
+		scope.selected++
+		if isBinaryExtension(path) {
 			continue
 		}
 		if containsNullByte(e.content[:min(512, len(e.content))]) {
@@ -350,13 +386,13 @@ func indexArchiveEntries(entries []archiveEntry, subPath string) (map[string][]b
 		}
 		if existing, ok := files[path]; ok {
 			if !bytes.Equal(existing, e.content) {
-				return nil, fmt.Errorf("archive path collision: %q is claimed by multiple entries with different content; only one could be scanned", path)
+				return nil, archiveScope{}, fmt.Errorf("archive path collision: %q is claimed by multiple entries with different content; only one could be scanned", path)
 			}
 			continue // identical duplicate: skipping it loses nothing
 		}
 		files[path] = e.content
 	}
-	return files, nil
+	return files, scope, nil
 }
 
 // containsNullByte checks if a byte slice contains a null byte (binary indicator).
