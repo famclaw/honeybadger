@@ -274,6 +274,18 @@ func run(cfg runConfig) (int, error) {
 		GithubToken: cfg.GithubToken,
 		GitlabToken: cfg.GitlabToken,
 		SubPath:     cfg.SubPath,
+		// Commit-pinned resume cache: a quota-exhausted rerun continues from
+		// already-fetched files instead of starting over. HONEYBADGER_CACHE_DIR
+		// overrides the location.
+		CacheDir: fetch.DefaultCacheDir(),
+	}
+
+	// Surface the GitHub auth mode (never the token) so an unauthenticated
+	// 60-req/h quota is visible before a large repo exhausts it mid-scan.
+	if _, ok := fetcher.(*fetch.GitHubFetcher); ok {
+		if err := emitter.Emit(engine.NewProgressEvent("fetch", fetch.AuthModeNote(cfg.GithubToken != ""))); err != nil {
+			fmt.Fprintf(os.Stderr, "warning: failed to write progress: %v\n", err)
+		}
 	}
 
 	// Emit fetch progress only after routing and the offline guard have

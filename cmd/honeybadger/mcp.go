@@ -122,6 +122,7 @@ func runScan(ctx context.Context, repoURL, paranoiaStr, installedSHA, installedT
 		GithubToken: githubToken,
 		GitlabToken: gitlabToken,
 		SubPath:     subPath,
+		CacheDir:    fetch.DefaultCacheDir(),
 	}
 
 	repo, err := fetcher.Fetch(ctx, repoURL, fetchOpts)

@@ -1,0 +1,346 @@
+package fetch
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+// quotaTestServer is a configurable GitHub API mock. Content requests succeed
+// until successesRemaining is exhausted, then return 403 rate-limited with a
+// reset time far in the future (beyond maxRateLimitWait).
+type quotaTestServer struct {
+	mu                 sync.Mutex
+	successesRemaining int
+	contentReqs        atomic.Int32
+	treePaths          []string
+	resetAt            int64
+	sha                string
+}
+
+func (s *quotaTestServer) setSHA(sha string) {
+	s.mu.Lock()
+	s.sha = sha
+	s.mu.Unlock()
+}
+
+func (s *quotaTestServer) currentSHA() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sha
+}
+
+func (s *quotaTestServer) handler() http.Handler {
+	mux := http.NewServeMux()
+	b64 := base64.StdEncoding.EncodeToString([]byte("package main\n"))
+
+	mux.HandleFunc("/repos/test-owner/test-repo", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-RateLimit-Limit", "60")
+		w.Header().Set("X-RateLimit-Remaining", "50")
+		w.Header().Set("X-RateLimit-Reset", fmt.Sprintf("%d", s.resetAt))
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"default_branch": "main",
+			"sha":            s.currentSHA(),
+			"created_at":     time.Now().AddDate(0, -1, 0).Format(time.RFC3339),
+			"pushed_at":      time.Now().AddDate(0, 0, -1).Format(time.RFC3339),
+		})
+	})
+	mux.HandleFunc("/repos/test-owner/test-repo/git/trees/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		tree := make([]map[string]string, 0, len(s.treePaths))
+		for _, p := range s.treePaths {
+			tree = append(tree, map[string]string{"path": p, "type": "blob"})
+		}
+		json.NewEncoder(w).Encode(map[string]interface{}{"tree": tree})
+	})
+	mux.HandleFunc("/repos/test-owner/test-repo/contents/", func(w http.ResponseWriter, r *http.Request) {
+		s.contentReqs.Add(1)
+		s.mu.Lock()
+		exhausted := s.successesRemaining <= 0
+		if !exhausted {
+			s.successesRemaining--
+		}
+		s.mu.Unlock()
+		if exhausted {
+			w.Header().Set("X-RateLimit-Remaining", "0")
+			w.Header().Set("X-RateLimit-Reset", fmt.Sprintf("%d", s.resetAt))
+			w.WriteHeader(http.StatusForbidden)
+			w.Write([]byte(`{"message":"API rate limit exceeded"}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]interface{}{"content": b64, "encoding": "base64"})
+	})
+	mux.HandleFunc("/repos/test-owner/test-repo/contributors", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`[]`))
+	})
+	mux.HandleFunc("/search/issues", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"items":[]}`))
+	})
+	return mux
+}
+
+func newQuotaTestServer(t *testing.T, successes int) (*httptest.Server, *quotaTestServer) {
+	t.Helper()
+	s := &quotaTestServer{
+		successesRemaining: successes,
+		resetAt:            time.Now().Add(59 * time.Minute).Unix(),
+		treePaths:          []string{"a.go", "b.go", "c.go", "d.go", "e.go", "f.go", "g.go", "h.go"},
+		sha:                "abc123def456",
+	}
+	srv := httptest.NewServer(s.handler())
+	t.Cleanup(srv.Close)
+	return srv, s
+}
+
+func allWarningsText(repo *Repo) string {
+	var b strings.Builder
+	for _, w := range repo.CoverageWarnings {
+		b.WriteString(w.Type)
+		b.WriteString("|")
+		b.WriteString(w.Severity)
+		b.WriteString("|")
+		b.WriteString(w.Check)
+		b.WriteString("|")
+		b.WriteString(w.Message)
+		b.WriteString("\n")
+	}
+	return b.String()
+}
+
+// TestGitHubQuotaExhaustionStopsEarly verifies that once the GitHub API reports
+// quota exhaustion with a reset beyond maxRateLimitWait, the per-file loop
+// stops issuing requests and reports an honest coverage-incomplete warning
+// with resume instructions instead of burning a request per remaining file.
+func TestGitHubQuotaExhaustionStopsEarly(t *testing.T) {
+	tests := []struct {
+		name              string
+		successes         int // content requests allowed before exhaustion
+		wantContentReqs   int // max content requests the fetcher may issue
+		wantFiles         int
+		wantWarnSubstring []string
+	}{
+		{
+			name:              "exhaustion after 3 files stops early",
+			successes:         3,
+			wantContentReqs:   4,
+			wantFiles:         3,
+			wantWarnSubstring: []string{"quota", "resume", "abc123def456"},
+		},
+		{
+			name:              "exhaustion before any file",
+			successes:         0,
+			wantContentReqs:   1,
+			wantFiles:         0,
+			wantWarnSubstring: []string{"quota", "resume"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv, s := newQuotaTestServer(t, tt.successes)
+			fetcher := &GitHubFetcher{BaseURL: srv.URL}
+
+			repo, err := fetcher.Fetch(context.Background(), "https://github.com/test-owner/test-repo", FetchOptions{})
+			if err != nil {
+				t.Fatalf("Fetch failed: %v", err)
+			}
+
+			gotReqs := int(s.contentReqs.Load())
+			if gotReqs > tt.wantContentReqs {
+				t.Errorf("issued %d content requests after quota exhaustion, want <= %d", gotReqs, tt.wantContentReqs)
+			}
+
+			if len(repo.Files) != tt.wantFiles {
+				t.Errorf("fetched %d files, want %d", len(repo.Files), tt.wantFiles)
+			}
+
+			warnText := allWarningsText(repo)
+			for _, sub := range tt.wantWarnSubstring {
+				if !strings.Contains(strings.ToLower(warnText), strings.ToLower(sub)) {
+					t.Errorf("coverage warnings missing %q; got:\n%s", sub, warnText)
+				}
+			}
+		})
+	}
+}
+
+// TestGitHubTokenNeverInOutput verifies the token value never appears in
+// errors, coverage warnings, or the auth-mode note, and is never written to
+// the resume cache.
+func TestGitHubTokenNeverInOutput(t *testing.T) {
+	const token = "ghp_UNITTESTSECRET123"
+
+	tests := []struct {
+		name string
+		run  func(t *testing.T)
+	}{
+		{
+			name: "quota-exhausted error and warnings do not contain token",
+			run: func(t *testing.T) {
+				srv, _ := newQuotaTestServer(t, 0)
+				fetcher := &GitHubFetcher{BaseURL: srv.URL}
+				repo, err := fetcher.Fetch(context.Background(), "https://github.com/test-owner/test-repo", FetchOptions{GithubToken: token})
+				if err != nil {
+					t.Fatalf("Fetch failed: %v", err)
+				}
+				if strings.Contains(allWarningsText(repo), token) {
+					t.Errorf("token leaked into coverage warnings")
+				}
+			},
+		},
+		{
+			name: "auth-mode note does not contain token",
+			run: func(t *testing.T) {
+				note := AuthModeNote(true)
+				if strings.Contains(note, token) || strings.Contains(note, "UNITTESTSECRET") {
+					t.Errorf("token leaked into auth-mode note: %q", note)
+				}
+				if !strings.Contains(note, "5000") {
+					t.Errorf("authenticated note should mention the 5000 req/h quota: %q", note)
+				}
+				if !strings.Contains(AuthModeNote(false), "60") {
+					t.Errorf("unauthenticated note should mention the 60 req/h quota: %q", AuthModeNote(false))
+				}
+			},
+		},
+		{
+			name: "resume cache files do not contain token",
+			run: func(t *testing.T) {
+				srv, _ := newQuotaTestServer(t, 100)
+				cacheDir := t.TempDir()
+				fetcher := &GitHubFetcher{BaseURL: srv.URL}
+				repo, err := fetcher.Fetch(context.Background(), "https://github.com/test-owner/test-repo", FetchOptions{GithubToken: token, CacheDir: cacheDir})
+				if err != nil {
+					t.Fatalf("Fetch failed: %v", err)
+				}
+				if len(repo.Files) == 0 {
+					t.Fatalf("expected fetched files")
+				}
+				err = filepath.WalkDir(cacheDir, func(p string, d os.DirEntry, err error) error {
+					if err != nil {
+						return err
+					}
+					if d.IsDir() {
+						return nil
+					}
+					data, err := os.ReadFile(p)
+					if err != nil {
+						return err
+					}
+					if strings.Contains(string(data), token) {
+						t.Errorf("token leaked into cache file %s", p)
+					}
+					return nil
+				})
+				if err != nil {
+					t.Fatalf("walking cache dir: %v", err)
+				}
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, tt.run)
+	}
+}
+
+// TestGitHubResumeSkipsCachedFiles verifies commit-pinned resume: after a
+// quota-limited run caches the files it fetched, a rerun with the same cache
+// directory continues from the pinned commit and skips already-fetched files
+// instead of starting over.
+func TestGitHubResumeSkipsCachedFiles(t *testing.T) {
+	tests := []struct {
+		name                string
+		useCache            bool
+		shaMoved            bool
+		wantRun1Files       int
+		wantRun2ContentReq  int
+		wantRun2Files       int
+		wantRun2NoQuotaWarn bool
+	}{
+		{
+			name:                "resume skips cached files",
+			useCache:            true,
+			shaMoved:            false,
+			wantRun1Files:       3,
+			wantRun2ContentReq:  5,
+			wantRun2Files:       8,
+			wantRun2NoQuotaWarn: true,
+		},
+		{
+			name:                "no cache dir restarts from scratch",
+			useCache:            false,
+			shaMoved:            false,
+			wantRun1Files:       3,
+			wantRun2ContentReq:  8,
+			wantRun2Files:       8,
+			wantRun2NoQuotaWarn: true,
+		},
+		{
+			name:                "moved commit invalidates cache",
+			useCache:            true,
+			shaMoved:            true,
+			wantRun1Files:       3,
+			wantRun2ContentReq:  8,
+			wantRun2Files:       8,
+			wantRun2NoQuotaWarn: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv, s := newQuotaTestServer(t, 3)
+			var cacheDir string
+			if tt.useCache {
+				cacheDir = t.TempDir()
+			}
+
+			repo1, err := (&GitHubFetcher{BaseURL: srv.URL}).Fetch(context.Background(), "https://github.com/test-owner/test-repo", FetchOptions{CacheDir: cacheDir})
+			if err != nil {
+				t.Fatalf("run 1 Fetch failed: %v", err)
+			}
+			if len(repo1.Files) != tt.wantRun1Files {
+				t.Fatalf("run 1 fetched %d files, want %d", len(repo1.Files), tt.wantRun1Files)
+			}
+
+			// Quota resets; the branch tip may or may not have moved. A rerun
+			// is a fresh process, so it gets a fresh fetcher (and quota view).
+			s.mu.Lock()
+			s.successesRemaining = 100
+			s.mu.Unlock()
+			if tt.shaMoved {
+				s.setSHA("fff999aaa888")
+			}
+
+			reqsBefore := s.contentReqs.Load()
+			repo2, err := (&GitHubFetcher{BaseURL: srv.URL}).Fetch(context.Background(), "https://github.com/test-owner/test-repo", FetchOptions{CacheDir: cacheDir})
+			if err != nil {
+				t.Fatalf("run 2 Fetch failed: %v", err)
+			}
+			gotReqs := int(s.contentReqs.Load() - reqsBefore)
+			if gotReqs != tt.wantRun2ContentReq {
+				t.Errorf("run 2 issued %d content requests, want %d", gotReqs, tt.wantRun2ContentReq)
+			}
+			if len(repo2.Files) != tt.wantRun2Files {
+				t.Errorf("run 2 fetched %d files, want %d", len(repo2.Files), tt.wantRun2Files)
+			}
+			if tt.wantRun2NoQuotaWarn && strings.Contains(allWarningsText(repo2), "quota") {
+				t.Errorf("run 2 should not report quota exhaustion:\n%s", allWarningsText(repo2))
+			}
+		})
+	}
+}
