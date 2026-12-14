@@ -527,3 +527,41 @@ func TestTarballUTF16BOMTextScanned(t *testing.T) {
 		}
 	}
 }
+
+// utf32LEBOM builds a UTF-32LE-encoded file: the four-byte BOM FF FE 00 00
+// followed by little-endian code points. Its first two bytes collide with
+// the UTF-16LE BOM, which must not route it into the UTF-16 transcoder.
+func utf32LEBOM(s string) []byte {
+	data := []byte{0xFF, 0xFE, 0x00, 0x00}
+	for _, r := range s {
+		data = append(data, byte(r), 0, 0, 0)
+	}
+	return data
+}
+
+func TestUTF32BOMFileStaysBinary(t *testing.T) {
+	content := string(utf32LEBOM("token = \"abc\"\n"))
+
+	tmp := t.TempDir()
+	if err := os.WriteFile(filepath.Join(tmp, "utf32le.txt"), []byte(content), 0644); err != nil {
+		t.Fatal(err)
+	}
+	repo, err := (&LocalFetcher{}).Fetch(context.Background(), tmp, FetchOptions{})
+	if err != nil {
+		t.Fatalf("Fetch failed: %v", err)
+	}
+	if got, ok := repo.Files["utf32le.txt"]; ok {
+		t.Errorf("UTF-32LE BOM file was transcoded as UTF-16 to %q, want binary skip", string(got))
+	}
+
+	t.Setenv("HONEYBADGER_TARBALL_ALLOWED_CIDRS", "127.0.0.0/8")
+	var calls int32
+	srv := serveTarGz(t, buildTarGz(t, [][2]string{{"utf32le.txt", content}}), &calls)
+	repo, err = (&TarballFetcher{}).Fetch(context.Background(), srv.URL+"/archive.tar.gz", FetchOptions{})
+	if err != nil {
+		t.Fatalf("Fetch failed: %v", err)
+	}
+	if got, ok := repo.Files["utf32le.txt"]; ok {
+		t.Errorf("archived UTF-32LE BOM file was transcoded as UTF-16 to %q, want binary skip", string(got))
+	}
+}

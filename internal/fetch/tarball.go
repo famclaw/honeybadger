@@ -644,9 +644,21 @@ func containsNullByte(data []byte) bool {
 	return false
 }
 
+// isUTF32BOM reports whether data starts with a four-byte UTF-32 BOM. The
+// little-endian form opens with the same two bytes as the UTF-16LE BOM, so
+// UTF-32 must be recognized first or it decodes as mojibake UTF-16.
+func isUTF32BOM(data []byte) bool {
+	return bytes.HasPrefix(data, []byte{0xFF, 0xFE, 0x00, 0x00}) ||
+		bytes.HasPrefix(data, []byte{0x00, 0x00, 0xFE, 0xFF})
+}
+
 // hasUTF16BOM reports whether data starts with a UTF-16 BOM (LE or BE).
 // Such files are text even though their null bytes would look binary.
+// UTF-32 BOM files are not UTF-16 text; they stay on the binary path.
 func hasUTF16BOM(data []byte) bool {
+	if isUTF32BOM(data) {
+		return false
+	}
 	return bytes.HasPrefix(data, []byte{0xFF, 0xFE}) || bytes.HasPrefix(data, []byte{0xFE, 0xFF})
 }
 
@@ -656,6 +668,8 @@ func transcodeUTF16(data []byte) ([]byte, bool) {
 	var order binary.ByteOrder
 	var body []byte
 	switch {
+	case isUTF32BOM(data):
+		return nil, false
 	case bytes.HasPrefix(data, []byte{0xFF, 0xFE}):
 		order, body = binary.LittleEndian, data[2:]
 	case bytes.HasPrefix(data, []byte{0xFE, 0xFF}):
