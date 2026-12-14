@@ -97,7 +97,7 @@ func TestNewAuditRecordCarriesProvenance(t *testing.T) {
 		false, "gpt-4o", true,
 		"family", "family", "online", "docker",
 		"2026-10-12T10:00:00Z", 1234,
-		sourceDigest, rulesDigest, "/home/op/.honeybadger/rules",
+		sourceDigest, rulesDigest, "/home/op/.honeybadger/rules", "operator-ignore-digest",
 		true,
 		1,
 		[]string{"target"}, nil,
@@ -138,6 +138,9 @@ func TestNewAuditRecordCarriesProvenance(t *testing.T) {
 	if p.RulesDir != "/home/op/.honeybadger/rules" {
 		t.Errorf("rules_dir = %q, want the user rules dir", p.RulesDir)
 	}
+	if p.OperatorIgnoreDigest != "operator-ignore-digest" {
+		t.Errorf("operator_ignore_digest = %q, want the supplied digest", p.OperatorIgnoreDigest)
+	}
 	if !p.PolicyTrusted {
 		t.Error("policy_trusted = false, want true")
 	}
@@ -166,7 +169,7 @@ func TestNewAuditRecordCarriesProvenance(t *testing.T) {
 func TestNewAuditRecordNormalizesEmptyCVESeverity(t *testing.T) {
 	record := NewAuditRecord("PASS", "r", "", map[string]int{}, 0, "", false, "", false,
 		"family", "family", "online", "", "2026-10-12T10:00:00Z", 1,
-		"deadbeef", "cafebabe", "", false, 0, nil, nil, nil, nil)
+		"deadbeef", "cafebabe", "", "", false, 0, nil, nil, nil, nil)
 	if record.CVEMaxSeverity != "none" {
 		t.Errorf("cve_max_severity = %q, want none", record.CVEMaxSeverity)
 	}
@@ -190,7 +193,7 @@ func TestAuditRecordBackwardCompatible(t *testing.T) {
 
 	record := NewAuditRecord("WARN", "r", "", map[string]int{"low": 1}, 0, "", false, "", false,
 		"family", "family", "online", "", "2026-01-01T00:00:00Z", 42,
-		"deadbeef", "cafebabe", "", false, 0, nil, nil, nil, nil)
+		"deadbeef", "cafebabe", "", "", false, 0, nil, nil, nil, nil)
 	b, err := json.Marshal(record)
 	if err != nil {
 		t.Fatalf("marshal new record: %v", err)
@@ -253,14 +256,16 @@ func splitLines(s string) []string {
 
 // --- FindTrustedPass / NewReuseReceipt (--installed-sha trust, finding #1) ---
 
-func passRecordWith(t *testing.T, path, sourceDigest, rulesDigest, paranoia string, policyTrusted bool, checks map[string]string) *AuditRecord {
+// passRecordOpts writes a PASS record with full control over the trust
+// fingerprint fields (tier, operator ignore digest) and check statuses.
+func passRecordOpts(t *testing.T, path, sourceDigest, rulesDigest, paranoia string, policyTrusted bool, tier, operatorIgnoreDigest string, checks map[string]string) *AuditRecord {
 	t.Helper()
 	rec := NewAuditRecord(
 		"PASS", "clean", "", map[string]int{},
 		0, "", false, "", false,
-		paranoia, paranoia, "offline", "none",
+		paranoia, paranoia, tier, "none",
 		"2026-01-01T00:00:00Z", 42,
-		sourceDigest, rulesDigest, "", policyTrusted,
+		sourceDigest, rulesDigest, "", operatorIgnoreDigest, policyTrusted,
 		0, nil, nil, nil,
 		checks,
 	)
@@ -268,6 +273,10 @@ func passRecordWith(t *testing.T, path, sourceDigest, rulesDigest, paranoia stri
 		t.Fatalf("WriteAudit: %v", err)
 	}
 	return rec
+}
+
+func passRecordWith(t *testing.T, path, sourceDigest, rulesDigest, paranoia string, policyTrusted bool, checks map[string]string) *AuditRecord {
+	return passRecordOpts(t, path, sourceDigest, rulesDigest, paranoia, policyTrusted, "offline", "", checks)
 }
 
 func TestFindTrustedPass(t *testing.T) {
@@ -306,7 +315,7 @@ func TestFindTrustedPass(t *testing.T) {
 					0, "", false, "", false,
 					paranoia, paranoia, "offline", "none",
 					"2026-01-01T00:00:00Z", 42,
-					srcDigest, rulesDig, "", false,
+					srcDigest, rulesDig, "", "", false,
 					0, nil, nil, nil,
 					map[string]string{"secrets": "ok"},
 				)
@@ -355,6 +364,78 @@ func TestFindTrustedPass(t *testing.T) {
 				passRecordWith(t, path, srcDigest, rulesDig, paranoia, false, map[string]string{"cve": "error: osv unreachable"})
 			},
 			query:   TrustQuery{SourceDigest: srcDigest, RulesDigest: rulesDig, EffectiveParanoia: paranoia},
+			wantHit: false,
+		},
+		{
+			name: "offline record cannot anchor an online invocation",
+			seed: func(t *testing.T, path string) {
+				passRecordOpts(t, path, srcDigest, rulesDig, paranoia, false, "offline", "", map[string]string{"secrets": "ok"})
+			},
+			query:   TrustQuery{SourceDigest: srcDigest, RulesDigest: rulesDig, EffectiveParanoia: paranoia, Tier: "online"},
+			wantHit: false,
+		},
+		{
+			name: "online record can anchor an offline invocation",
+			seed: func(t *testing.T, path string) {
+				passRecordOpts(t, path, srcDigest, rulesDig, paranoia, false, "online", "", map[string]string{"secrets": "ok"})
+			},
+			query:   TrustQuery{SourceDigest: srcDigest, RulesDigest: rulesDig, EffectiveParanoia: paranoia, Tier: "offline"},
+			wantHit: true,
+		},
+		{
+			name: "online record anchors an online invocation",
+			seed: func(t *testing.T, path string) {
+				passRecordOpts(t, path, srcDigest, rulesDig, paranoia, false, "online", "", map[string]string{"secrets": "ok"})
+			},
+			query:   TrustQuery{SourceDigest: srcDigest, RulesDigest: rulesDig, EffectiveParanoia: paranoia, Tier: "online"},
+			wantHit: true,
+		},
+		{
+			name: "operator ignore digest mismatch does not anchor",
+			seed: func(t *testing.T, path string) {
+				passRecordOpts(t, path, srcDigest, rulesDig, paranoia, false, "offline", "digest-a", map[string]string{"secrets": "ok"})
+			},
+			query:   TrustQuery{SourceDigest: srcDigest, RulesDigest: rulesDig, EffectiveParanoia: paranoia, OperatorIgnoreDigest: "digest-b"},
+			wantHit: false,
+		},
+		{
+			name: "matching operator ignore digest anchors trust",
+			seed: func(t *testing.T, path string) {
+				passRecordOpts(t, path, srcDigest, rulesDig, paranoia, false, "offline", "digest-a", map[string]string{"secrets": "ok"})
+			},
+			query:   TrustQuery{SourceDigest: srcDigest, RulesDigest: rulesDig, EffectiveParanoia: paranoia, OperatorIgnoreDigest: "digest-a"},
+			wantHit: true,
+		},
+		{
+			name: "record without operator digest cannot anchor a digest-pinned query",
+			seed: func(t *testing.T, path string) {
+				passRecordWith(t, path, srcDigest, rulesDig, paranoia, false, map[string]string{"secrets": "ok"})
+			},
+			query:   TrustQuery{SourceDigest: srcDigest, RulesDigest: rulesDig, EffectiveParanoia: paranoia, OperatorIgnoreDigest: "digest-a"},
+			wantHit: false,
+		},
+		{
+			name: "record missing an expected check does not anchor",
+			seed: func(t *testing.T, path string) {
+				passRecordWith(t, path, srcDigest, rulesDig, paranoia, false, map[string]string{"secrets": "ok"})
+			},
+			query:   TrustQuery{SourceDigest: srcDigest, RulesDigest: rulesDig, EffectiveParanoia: paranoia, ExpectedChecks: []string{"secrets", "cve"}},
+			wantHit: false,
+		},
+		{
+			name: "record covering all expected checks anchors",
+			seed: func(t *testing.T, path string) {
+				passRecordWith(t, path, srcDigest, rulesDig, paranoia, false, map[string]string{"secrets": "ok", "cve": "ok"})
+			},
+			query:   TrustQuery{SourceDigest: srcDigest, RulesDigest: rulesDig, EffectiveParanoia: paranoia, ExpectedChecks: []string{"secrets"}},
+			wantHit: true,
+		},
+		{
+			name: "failed expected check does not anchor",
+			seed: func(t *testing.T, path string) {
+				passRecordWith(t, path, srcDigest, rulesDig, paranoia, false, map[string]string{"cve": "error: osv.dev unreachable"})
+			},
+			query:   TrustQuery{SourceDigest: srcDigest, RulesDigest: rulesDig, EffectiveParanoia: paranoia, ExpectedChecks: []string{"cve"}},
 			wantHit: false,
 		},
 		{
@@ -419,7 +500,7 @@ func writeFileLines(path string, lines ...string) error {
 }
 
 func TestNewReuseReceipt(t *testing.T) {
-	rec := NewReuseReceipt("src", "rules", "family", false, "2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z")
+	rec := NewReuseReceipt("src", "rules", "family", false, "offline", "op-digest", "2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z")
 	if !rec.AuditReused {
 		t.Error("reuse receipt not marked AuditReused")
 	}
@@ -428,6 +509,14 @@ func TestNewReuseReceipt(t *testing.T) {
 	}
 	if rec.Provenance.SourceDigest != "src" || rec.Provenance.RulesDigest != "rules" || rec.EffectiveParanoia != "family" {
 		t.Errorf("reuse receipt provenance mismatch: %+v", rec.Provenance)
+	}
+	// The receipt must pin the invocation's tier and operator ignore digest,
+	// so a later invocation queries the same fingerprint fields.
+	if rec.Tier != "offline" {
+		t.Errorf("reuse receipt tier = %q, want offline", rec.Tier)
+	}
+	if rec.Provenance.OperatorIgnoreDigest != "op-digest" {
+		t.Errorf("reuse receipt operator_ignore_digest = %q, want op-digest", rec.Provenance.OperatorIgnoreDigest)
 	}
 	if !strings.Contains(rec.Reasoning, "2026-01-01T00:00:00Z") {
 		t.Errorf("reuse receipt reasoning does not cite prior record: %q", rec.Reasoning)
@@ -439,7 +528,7 @@ func TestNewReuseReceipt(t *testing.T) {
 	if err := WriteAudit(path, rec); err != nil {
 		t.Fatalf("WriteAudit: %v", err)
 	}
-	got, err := FindTrustedPass(path, TrustQuery{SourceDigest: "src", RulesDigest: "rules", EffectiveParanoia: "family"})
+	got, err := FindTrustedPass(path, TrustQuery{SourceDigest: "src", RulesDigest: "rules", EffectiveParanoia: "family", OperatorIgnoreDigest: "op-digest"})
 	if err != nil {
 		t.Fatalf("FindTrustedPass: %v", err)
 	}

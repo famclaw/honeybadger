@@ -37,6 +37,14 @@ type Provenance struct {
 	// .honeybadgerignore (the --trust-target-ignore flag or
 	// HONEYBADGER_TRUST_TARGET_IGNORE=1).
 	PolicyTrusted bool `json:"policy_trusted"`
+	// OperatorIgnoreDigest is the SHA256 of the operator-supplied
+	// --ignore-file content in effect when this record was written (empty
+	// when no operator ignore file was supplied). Operator suppressions
+	// change which findings a PASS attests to, and the file lives outside
+	// the scanned repo, so the source digest does not cover it: pinning
+	// its digest keeps a PASS recorded under one operator policy from
+	// authorizing an invocation under a different one (or under none).
+	OperatorIgnoreDigest string `json:"operator_ignore_digest,omitempty"`
 	// Suppress captures the suppression decisions applied to findings.
 	Suppress SuppressDecision `json:"suppress"`
 	// Checks maps scanner name to "ok" or "error: <message>". Every
@@ -103,7 +111,7 @@ func NewAuditRecord(
 	attested bool, llmModel string, llmUsed bool,
 	paranoia, effectiveParanoia, tier, sandbox string,
 	scannedAt string, durationMS int64,
-	sourceDigest, rulesDigest, rulesDir string,
+	sourceDigest, rulesDigest, rulesDir, operatorIgnoreDigest string,
 	policyTrusted bool,
 	suppressedCount int,
 	applied, ignored []string,
@@ -134,10 +142,11 @@ func NewAuditRecord(
 		ScannedAt:         scannedAt,
 		DurationMS:        durationMS,
 		Provenance: Provenance{
-			SourceDigest:  sourceDigest,
-			RulesDigest:   rulesDigest,
-			RulesDir:      rulesDir,
-			PolicyTrusted: policyTrusted,
+			SourceDigest:         sourceDigest,
+			RulesDigest:          rulesDigest,
+			RulesDir:             rulesDir,
+			PolicyTrusted:        policyTrusted,
+			OperatorIgnoreDigest: operatorIgnoreDigest,
 			Suppress: SuppressDecision{
 				SuppressedCount: suppressedCount,
 				Applied:         applied,
@@ -185,13 +194,32 @@ type TrustQuery struct {
 	// PolicyTrusted records whether the target-authored .honeybadgerignore
 	// was trusted for the prior scan.
 	PolicyTrusted bool
+	// Tier is the network tier of the invocation seeking reuse. An
+	// offline-tier record skipped network-dependent checks (e.g. the CVE
+	// query under --offline) and must never authorize an online
+	// invocation; an online record proves strictly more and may anchor an
+	// offline one.
+	Tier string
+	// OperatorIgnoreDigest is the SHA256 of the operator --ignore-file
+	// content in effect for this invocation (empty when none was
+	// supplied). Only a record written under the same operator
+	// suppression policy can anchor trust.
+	OperatorIgnoreDigest string
+	// ExpectedChecks lists the checks this invocation would run (every
+	// scanner for the effective paranoia, plus "llm" when LLM analysis
+	// was requested). A record anchors trust only when every expected
+	// check is present and completed — a record from a narrower
+	// invocation cannot authorize a broader one.
+	ExpectedChecks []string
 }
 
 // FindTrustedPass reports the audit record that authorizes reusing a prior
 // PASS for sourceDigest under the queried policy, or nil when no such record
 // exists. A record anchors trust only when it is a complete PASS for the
 // exact same source content and policy: verdict PASS, matching provenance
-// digests and trust decision, and no failed check. A missing or
+// digests and trust decision (including the operator ignore-file digest), a
+// tier that covers the checks this invocation would run, no failed check,
+// and every expected check present and completed. A missing or
 // unreadable audit file yields (nil, nil)/(nil, err) — never trust — so the
 // caller falls through to a full scan. Malformed lines are skipped: they
 // cannot anchor trust.
@@ -224,7 +252,15 @@ func FindTrustedPass(path string, q TrustQuery) (*AuditRecord, error) {
 		if rec.Provenance.SourceDigest != q.SourceDigest ||
 			rec.Provenance.RulesDigest != q.RulesDigest ||
 			rec.Provenance.PolicyTrusted != q.PolicyTrusted ||
+			rec.Provenance.OperatorIgnoreDigest != q.OperatorIgnoreDigest ||
 			rec.EffectiveParanoia != q.EffectiveParanoia {
+			continue
+		}
+		// An offline-tier record never ran the network-dependent checks
+		// (e.g. the CVE query under --offline), so it must not authorize
+		// an online invocation that would run them. An online record
+		// proves strictly more and may anchor an offline one.
+		if q.Tier == "online" && rec.Tier != "online" {
 			continue
 		}
 		failed := false
@@ -235,6 +271,20 @@ func FindTrustedPass(path string, q TrustQuery) (*AuditRecord, error) {
 			}
 		}
 		if failed {
+			continue
+		}
+		// Every check this invocation expects must be present and
+		// completed in the record; a missing check means the record was
+		// written under a narrower configuration and cannot anchor trust.
+		complete := true
+		for _, name := range q.ExpectedChecks {
+			status, ok := rec.Provenance.Checks[name]
+			if !ok || strings.HasPrefix(status, "error:") {
+				complete = false
+				break
+			}
+		}
+		if !complete {
 			continue
 		}
 		return rec, nil
@@ -249,19 +299,21 @@ func FindTrustedPass(path string, q TrustQuery) (*AuditRecord, error) {
 // shortcut fires: a durable receipt proving this invocation was cleared by
 // a trusted prior PASS record for the same source and policy, instead of
 // leaving the requested audit file without a line for this run.
-func NewReuseReceipt(sourceDigest, rulesDigest, effectiveParanoia string, policyTrusted bool, priorScannedAt string, scannedAt string) *AuditRecord {
+func NewReuseReceipt(sourceDigest, rulesDigest, effectiveParanoia string, policyTrusted bool, tier, operatorIgnoreDigest string, priorScannedAt string, scannedAt string) *AuditRecord {
 	return &AuditRecord{
 		Type:              "result",
 		Verdict:           "PASS",
 		Reasoning:         fmt.Sprintf("Installed content matches a previously audited PASS (record scanned at %s) under the same policy", priorScannedAt),
 		ScannedAt:         scannedAt,
+		Tier:              tier,
 		EffectiveParanoia: effectiveParanoia,
 		AuditReused:       true,
 		Provenance: Provenance{
-			SourceDigest:  sourceDigest,
-			RulesDigest:   rulesDigest,
-			PolicyTrusted: policyTrusted,
-			Checks:        map[string]string{"audit_reuse": "ok"},
+			SourceDigest:         sourceDigest,
+			RulesDigest:          rulesDigest,
+			PolicyTrusted:        policyTrusted,
+			OperatorIgnoreDigest: operatorIgnoreDigest,
+			Checks:               map[string]string{"audit_reuse": "ok"},
 		},
 	}
 }

@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -302,41 +304,64 @@ func run(cfg runConfig) (int, error) {
 		return 1, fmt.Errorf("fetching repo: %w", err)
 	}
 
+	// Trust-fingerprint inputs: options that change which checks this
+	// invocation runs must be pinned into the audit trust query, or a PASS
+	// recorded under a narrower configuration could authorize a broader
+	// reuse. Declared here (before the shortcut) because the query needs
+	// them, and llmRequested feeds the expected-check set.
+	llmRequested := scan.AtLeast(paranoia, scan.ParanoiaFamily) && cfg.LLMEndpoint != "" && !cfg.Offline
+	operatorIgnoreDigest, iodErr := ignoreFileDigest(cfg.IgnoreFile)
+	if iodErr != nil {
+		// Fail closed: without a digest pin, trust lookup is skipped and
+		// the full scan runs (and will surface the ignore-file error).
+		fmt.Fprintf(os.Stderr, "warning: cannot fingerprint operator ignore file: %v; audit trust lookup skipped\n", iodErr)
+	}
+	trustParanoia, _ := scan.ParseParanoia(effectiveParanoia)
+	expectedChecks := engine.BuildScannerNames(scan.Options{Paranoia: trustParanoia})
+	if llmRequested {
+		expectedChecks = append(expectedChecks, "llm")
+	}
+
 	// 13a. Update verification: --installed-sha
 	// --force bypasses this audit cache so the scan always runs
 	// ("force scan even if already audited").
 	// A caller-supplied digest alone must never authorize PASS: the
 	// shortcut fires only when the audit DB holds a complete PASS record
 	// for this exact source content under the same policy (paranoia +
-	// rules digest + trust decision). Without a trusted record the full
+	// rules digest + trust decision + network tier + operator ignore-file
+	// digest + expected check coverage). Without a trusted record the full
 	// scan runs — fail-closed.
-	if cfg.InstalledSHA != "" && !cfg.Force {
+	if cfg.InstalledSHA != "" && !cfg.Force && iodErr == nil {
 		archiveHash := engine.ComputeRepoHash(repo)
 		if archiveHash == cfg.InstalledSHA && cfg.DBPath != "" {
 			trusted, terr := store.FindTrustedPass(cfg.DBPath, store.TrustQuery{
-				SourceDigest:      archiveHash,
-				EffectiveParanoia: effectiveParanoia,
-				RulesDigest:       rulesDigest,
-				PolicyTrusted:     trustTargetIgnore,
+				SourceDigest:         archiveHash,
+				EffectiveParanoia:    effectiveParanoia,
+				RulesDigest:          rulesDigest,
+				PolicyTrusted:        trustTargetIgnore,
+				Tier:                 tier,
+				OperatorIgnoreDigest: operatorIgnoreDigest,
+				ExpectedChecks:       expectedChecks,
 			})
 			if terr != nil {
 				fmt.Fprintf(os.Stderr, "warning: audit trust lookup failed: %v; running full scan\n", terr)
 			}
 			if trusted != nil {
+				// The durable receipt is written BEFORE the PASS result
+				// event: a consumer gating on parsed result events must
+				// never see an unqualified PASS for an invocation that
+				// could not leave a receipt in the audit DB.
+				receipt := store.NewReuseReceipt(archiveHash, rulesDigest, effectiveParanoia, trustTargetIgnore, tier, operatorIgnoreDigest, trusted.ScannedAt, time.Now().UTC().Format(time.RFC3339))
+				if err := store.WriteAudit(cfg.DBPath, receipt); err != nil {
+					fmt.Fprintf(os.Stderr, "warning: audit write failed: %v\n", err)
+					return 1, nil
+				}
 				if err := emitter.Emit(engine.ResultEarlyEvent{
 					Type:      "result",
 					Verdict:   "PASS",
 					Reasoning: fmt.Sprintf("Installed SHA matches fetched repository content; trusted prior PASS record (scanned %s) found in audit DB", trusted.ScannedAt),
 				}); err != nil {
 					return 1, fmt.Errorf("writing output: %w", err)
-				}
-				// A requested audit DB still receives a durable receipt for
-				// this invocation, so a reused PASS never leaves automation
-				// without a record.
-				receipt := store.NewReuseReceipt(archiveHash, rulesDigest, effectiveParanoia, trustTargetIgnore, trusted.ScannedAt, time.Now().UTC().Format(time.RFC3339))
-				if err := store.WriteAudit(cfg.DBPath, receipt); err != nil {
-					fmt.Fprintf(os.Stderr, "warning: audit write failed: %v\n", err)
-					return 1, nil
 				}
 				return 0, nil
 			}
@@ -469,7 +494,6 @@ func run(cfg runConfig) (int, error) {
 	// 9. LLM verdict
 	var llmVerdict *report.LLMVerdict
 	llmUsed := false
-	llmRequested := scan.AtLeast(paranoia, scan.ParanoiaFamily) && cfg.LLMEndpoint != "" && !cfg.Offline
 	llmFailure := ""
 	if llmRequested {
 		if err := emitter.Emit(engine.NewProgressEvent("llm", "Asking LLM for verdict...")); err != nil {
@@ -620,6 +644,7 @@ func run(cfg runConfig) (int, error) {
 			sourceDigest,
 			rulesDigest,
 			cfg.RulesDir,
+			operatorIgnoreDigest,
 			trustTargetIgnore,
 			suppressedCount,
 			outcome.Applied, outcome.Ignored,
@@ -718,6 +743,24 @@ func ignorePolicyLoadError(operatorFile string, err error) error {
 		"operator policy file (--ignore-file %q) failed to load; it is trusted operator input and must parse. "+
 			"The target's own .honeybadgerignore is a separate, untrusted-by-default source and only produces a warning, not this error. "+
 			"Underlying error: %w", operatorFile, err)
+}
+
+// ignoreFileDigest returns the SHA256 of the operator-supplied ignore file
+// content, or "" when no file is supplied. The digest pins the operator
+// suppression policy into the audit trust query: a PASS recorded under one
+// operator policy must not authorize an invocation under a different one
+// (or under none). An unreadable file is an error — the caller fails closed
+// by skipping the trust lookup and running the full scan.
+func ignoreFileDigest(path string) (string, error) {
+	if path == "" {
+		return "", nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:]), nil
 }
 
 func serveMCP(rulesDir string) error {
