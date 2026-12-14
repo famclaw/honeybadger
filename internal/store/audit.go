@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"sort"
 	"strings"
@@ -279,8 +280,78 @@ type TrustQuery struct {
 // the checks this invocation would run, no failed check,
 // and every expected check present and completed. A missing or
 // unreadable audit file yields (nil, nil)/(nil, err) — never trust — so the
-// caller falls through to a full scan. Malformed lines are skipped: they
-// cannot anchor trust.
+// caller falls through to a full scan. Malformed and over-long lines are
+// skipped: they cannot anchor trust.
+// maxAuditLineBytes caps how large a single audit record line
+// FindTrustedPass will parse. WriteAudit has no size limit — records carry
+// unbounded lists (suppression decisions) — so a legitimately large record
+// can exceed any fixed cap. Over-long lines are skipped, never fatal: an
+// unparseable line cannot anchor trust anyway, and skipping it only reduces
+// trust, while aborting would break reuse for every well-formed record in
+// the file.
+const maxAuditLineBytes = 8 * 1024 * 1024
+
+// auditLineReader yields newline-delimited lines from a reader with a hard
+// per-line size cap. It exists because bufio.Scanner dies permanently on
+// over-long lines (ErrTooLong), which would abort the whole trust lookup;
+// this reader consumes and skips the over-long line and continues with the
+// next one.
+type auditLineReader struct {
+	rd      *bufio.Reader
+	pending []byte
+}
+
+// next returns the next line without its trailing newline. It reports
+// io.EOF when the input is exhausted (a final line without a trailing
+// newline is returned first). Over-long lines are consumed and skipped
+// without being returned.
+func (r *auditLineReader) next() ([]byte, error) {
+	for {
+		if i := bytes.IndexByte(r.pending, '\n'); i >= 0 {
+			line := r.pending[:i]
+			r.pending = append([]byte(nil), r.pending[i+1:]...)
+			return line, nil
+		}
+		if len(r.pending) > maxAuditLineBytes {
+			r.pending = r.pending[:0]
+			r.skipOversized()
+			continue
+		}
+		chunk := make([]byte, 32*1024)
+		n, err := r.rd.Read(chunk)
+		r.pending = append(r.pending, chunk[:n]...)
+		if err != nil {
+			if err == io.EOF {
+				if len(r.pending) > 0 {
+					line := r.pending
+					r.pending = nil
+					return line, nil
+				}
+				return nil, io.EOF
+			}
+			return nil, err
+		}
+	}
+}
+
+// skipOversized consumes and discards input until the next newline,
+// keeping any bytes after it as the start of the next line.
+func (r *auditLineReader) skipOversized() {
+	chunk := make([]byte, 32*1024)
+	for {
+		n, err := r.rd.Read(chunk)
+		if n > 0 {
+			if i := bytes.IndexByte(chunk[:n], '\n'); i >= 0 {
+				r.pending = append(r.pending[:0], chunk[i+1:n]...)
+				return
+			}
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
 func FindTrustedPass(path string, q TrustQuery) (*AuditRecord, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -291,10 +362,16 @@ func FindTrustedPass(path string, q TrustQuery) (*AuditRecord, error) {
 	}
 	defer f.Close()
 
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	for sc.Scan() {
-		line := bytes.TrimSpace(sc.Bytes())
+	lines := &auditLineReader{rd: bufio.NewReader(f)}
+	for {
+		raw, err := lines.next()
+		if err != nil {
+			if err == io.EOF {
+				break
+			}
+			return nil, fmt.Errorf("reading audit file: %w", err)
+		}
+		line := bytes.TrimSpace(raw)
 		if len(line) == 0 {
 			continue
 		}
@@ -351,28 +428,47 @@ func FindTrustedPass(path string, q TrustQuery) (*AuditRecord, error) {
 		}
 		return rec, nil
 	}
-	if err := sc.Err(); err != nil {
-		return nil, fmt.Errorf("reading audit file: %w", err)
-	}
 	return nil, nil
 }
 
 // NewReuseReceipt builds the audit record written when the --installed-sha
 // shortcut fires: a durable receipt proving this invocation was cleared by
 // a trusted prior PASS record for the same source and policy, instead of
-// leaving the requested audit file without a line for this run.
-func NewReuseReceipt(sourceDigest, rulesDigest, effectiveParanoia string, policyTrusted bool, tier, operatorIgnoreDigest, toolManifestDigest, toolBaselineDigest, toolHashDigest, llmIdentityDigest string, priorScannedAt string, scannedAt string) *AuditRecord {
+// leaving the requested audit file without a line for this run. The receipt
+// carries the same field set as a full-scan record (paranoia, sandbox,
+// finding counts, CVE severity, attestation, LLM usage, rules dir,
+// duration) so consumers filtering or reporting on the audit DB see
+// comparable rows; result-descriptive fields are copied from the trusted
+// prior record, invocation-descriptive fields describe this run. Checks
+// stays {"audit_reuse":"ok"} so the receipt cannot impersonate a full scan
+// for a later invocation's expected-check query.
+func NewReuseReceipt(trusted *AuditRecord, sourceDigest, rulesDigest, rulesDir, effectiveParanoia, paranoia, tier, sandbox, operatorIgnoreDigest, toolManifestDigest, toolBaselineDigest, toolHashDigest, llmIdentityDigest string, policyTrusted bool, scannedAt string, durationMS int64) *AuditRecord {
+	findingCounts := trusted.FindingCounts
+	if findingCounts == nil {
+		findingCounts = map[string]int{}
+	}
 	return &AuditRecord{
 		Type:              "result",
 		Verdict:           "PASS",
-		Reasoning:         fmt.Sprintf("Installed content matches a previously audited PASS (record scanned at %s) under the same policy", priorScannedAt),
-		ScannedAt:         scannedAt,
-		Tier:              tier,
+		Reasoning:         fmt.Sprintf("Installed content matches a previously audited PASS (record scanned at %s) under the same policy", trusted.ScannedAt),
+		KeyFinding:        trusted.KeyFinding,
+		FindingCounts:     findingCounts,
+		CVECount:          trusted.CVECount,
+		CVEMaxSeverity:    cveMaxSev(trusted.CVEMaxSeverity),
+		Attested:          trusted.Attested,
+		LLMModel:          trusted.LLMModel,
+		LLMUsed:           trusted.LLMUsed,
+		Paranoia:          paranoia,
 		EffectiveParanoia: effectiveParanoia,
+		Tier:              tier,
+		Sandbox:           sandbox,
+		ScannedAt:         scannedAt,
+		DurationMS:        durationMS,
 		AuditReused:       true,
 		Provenance: Provenance{
 			SourceDigest:         sourceDigest,
 			RulesDigest:          rulesDigest,
+			RulesDir:             rulesDir,
 			PolicyTrusted:        policyTrusted,
 			OperatorIgnoreDigest: operatorIgnoreDigest,
 			ToolManifestDigest:   toolManifestDigest,

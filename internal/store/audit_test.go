@@ -647,6 +647,39 @@ func TestFindTrustedPass_UnreadableFileErrors(t *testing.T) {
 	}
 }
 
+func TestFindTrustedPass_SkipsOverlongLines(t *testing.T) {
+	// WriteAudit has no size limit, so a record with a huge suppressed-rules
+	// list can exceed the per-line cap. An over-long line must be skipped,
+	// not abort the lookup: a valid PASS record later in the file must still
+	// anchor trust, and an all-overlong file must yield (nil, nil).
+	dir := t.TempDir()
+	path := filepath.Join(dir, "audit.jsonl")
+	overlong := strings.Repeat("x", maxAuditLineBytes+1024)
+	if err := writeFileLines(path, overlong); err != nil {
+		t.Fatal(err)
+	}
+	passRecordWith(t, path, "src", "rules", "family", false, map[string]string{"secrets": "ok"})
+	rec, err := FindTrustedPass(path, TrustQuery{SourceDigest: "src", RulesDigest: "rules", EffectiveParanoia: "family"})
+	if err != nil {
+		t.Fatalf("FindTrustedPass aborted on over-long line: %v", err)
+	}
+	if rec == nil {
+		t.Fatal("FindTrustedPass did not find the valid record after an over-long line")
+	}
+
+	overlongOnly := filepath.Join(dir, "overlong-only.jsonl")
+	if err := writeFileLines(overlongOnly, overlong, strings.Repeat("y", maxAuditLineBytes+2048)); err != nil {
+		t.Fatal(err)
+	}
+	rec, err = FindTrustedPass(overlongOnly, TrustQuery{SourceDigest: "src", RulesDigest: "rules", EffectiveParanoia: "family"})
+	if err != nil {
+		t.Fatalf("FindTrustedPass aborted on over-long-only file: %v", err)
+	}
+	if rec != nil {
+		t.Errorf("FindTrustedPass returned %+v from an all-overlong file, want nil", rec)
+	}
+}
+
 func writeFileLines(path string, lines ...string) error {
 	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
 	if err != nil {
@@ -662,7 +695,17 @@ func writeFileLines(path string, lines ...string) error {
 }
 
 func TestNewReuseReceipt(t *testing.T) {
-	rec := NewReuseReceipt("src", "rules", "family", false, "offline", "op-digest", "manifest-digest", "baseline-digest", "tool-hash-digest", "llm-identity-digest", "2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z")
+	trusted := &AuditRecord{
+		ScannedAt:      "2026-01-01T00:00:00Z",
+		FindingCounts:  map[string]int{"high": 2},
+		CVECount:       3,
+		CVEMaxSeverity: "high",
+		KeyFinding:     "prior key finding",
+		Attested:       true,
+		LLMModel:       "llm-x",
+		LLMUsed:        true,
+	}
+	rec := NewReuseReceipt(trusted, "src", "rules", "/rules/dir", "family", "strict", "offline", "sandbox", "op-digest", "manifest-digest", "baseline-digest", "tool-hash-digest", "llm-identity-digest", false, "2026-01-02T00:00:00Z", 17)
 	if !rec.AuditReused {
 		t.Error("reuse receipt not marked AuditReused")
 	}
@@ -671,6 +714,39 @@ func TestNewReuseReceipt(t *testing.T) {
 	}
 	if rec.Provenance.SourceDigest != "src" || rec.Provenance.RulesDigest != "rules" || rec.EffectiveParanoia != "family" {
 		t.Errorf("reuse receipt provenance mismatch: %+v", rec.Provenance)
+	}
+	// The receipt must fill the invocation-descriptive fields a full-scan
+	// record would carry, so audit-DB consumers filtering by paranoia,
+	// sandbox, rules dir, or duration see comparable rows.
+	if rec.Paranoia != "strict" {
+		t.Errorf("reuse receipt paranoia = %q, want strict", rec.Paranoia)
+	}
+	if rec.Provenance.RulesDir != "/rules/dir" {
+		t.Errorf("reuse receipt rules_dir = %q, want /rules/dir", rec.Provenance.RulesDir)
+	}
+	if rec.Sandbox != "sandbox" {
+		t.Errorf("reuse receipt sandbox = %q, want sandbox", rec.Sandbox)
+	}
+	if rec.DurationMS != 17 {
+		t.Errorf("reuse receipt duration_ms = %d, want 17", rec.DurationMS)
+	}
+	// Result-descriptive fields must be copied from the trusted prior
+	// record so the receipt stands in for the scan it reuses.
+	if rec.FindingCounts == nil || rec.FindingCounts["high"] != 2 {
+		t.Errorf("reuse receipt finding_counts = %v, want {high:2}", rec.FindingCounts)
+	}
+	if rec.CVECount != 3 || rec.CVEMaxSeverity != "high" {
+		t.Errorf("reuse receipt CVE fields = (%d, %q), want (3, high)", rec.CVECount, rec.CVEMaxSeverity)
+	}
+	if rec.KeyFinding != "prior key finding" || !rec.Attested || rec.LLMModel != "llm-x" || !rec.LLMUsed {
+		t.Errorf("reuse receipt did not copy result fields from prior record: %+v", rec)
+	}
+	// A prior record with nil finding counts must not produce a receipt
+	// with nil counts.
+	nilCounts := &AuditRecord{ScannedAt: "2026-01-01T00:00:00Z"}
+	nilReceipt := NewReuseReceipt(nilCounts, "src", "rules", "", "family", "family", "offline", "none", "", "", "", "", "", false, "2026-01-02T00:00:00Z", 0)
+	if nilReceipt.FindingCounts == nil {
+		t.Error("receipt with nil prior counts has nil finding_counts, want empty map")
 	}
 	// The receipt must pin the invocation's tier and operator ignore digest,
 	// so a later invocation queries the same fingerprint fields.

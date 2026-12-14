@@ -405,7 +405,7 @@ func run(cfg runConfig) (int, error) {
 				// event: a consumer gating on parsed result events must
 				// never see an unqualified PASS for an invocation that
 				// could not leave a receipt in the audit DB.
-				receipt := store.NewReuseReceipt(archiveHash, rulesDigest, effectiveParanoia, trustTargetIgnore, tier, operatorIgnoreDigest, toolManifestDigest, toolBaselineDigest, toolHashDigest, llmIdentityDigest, trusted.ScannedAt, time.Now().UTC().Format(time.RFC3339))
+				receipt := store.NewReuseReceipt(trusted, archiveHash, rulesDigest, cfg.RulesDir, effectiveParanoia, string(paranoia), tier, sandboxType, operatorIgnoreDigest, toolManifestDigest, toolBaselineDigest, toolHashDigest, llmIdentityDigest, trustTargetIgnore, time.Now().UTC().Format(time.RFC3339), time.Since(start).Milliseconds())
 				if err := store.WriteAudit(cfg.DBPath, receipt); err != nil {
 					fmt.Fprintf(os.Stderr, "warning: audit write failed: %v\n", err)
 					return 1, nil
