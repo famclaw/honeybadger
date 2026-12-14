@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -300,12 +301,15 @@ func TestE2E_LLMInputRedactionAndAuditSanitization(t *testing.T) {
 
 		cmd := exec.Command(testBinary, "scan", target, "--paranoia", "family", "--llm", srv.URL, "--db", auditPath, "--format", "ndjson")
 		cmd.Env = filterEnv(os.Environ(), "HONEYBADGER_LLM", "HONEYBADGER_LLM_KEY", "HONEYBADGER_LLM_MODEL")
-		out, _ := cmd.CombinedOutput()
+		out, runErr := cmd.CombinedOutput()
+		requireExitCode(t, runErr, 2, string(out))
 
-		if body := mock.received(); body != "" && strings.Contains(body, fakeAWSKey) {
+		body := mock.received()
+		if body == "" {
+			t.Fatalf("mock LLM received no request (output: %s)", truncate(string(out), 400))
+		}
+		if strings.Contains(body, fakeAWSKey) {
 			t.Error("LLM request payload contains a detected secret span")
-		} else if body == "" {
-			t.Log("warning: mock received no request body")
 		}
 		if strings.Contains(string(out), fakeAWSKey) {
 			t.Error("emitted NDJSON contains a detected secret (snippet not redacted)")
@@ -325,7 +329,11 @@ func TestE2E_LLMInputRedactionAndAuditSanitization(t *testing.T) {
 
 		cmd := exec.Command(testBinary, "scan", target, "--paranoia", "family", "--llm", srv.URL, "--db", auditPath, "--format", "ndjson")
 		cmd.Env = filterEnv(os.Environ(), "HONEYBADGER_LLM", "HONEYBADGER_LLM_KEY", "HONEYBADGER_LLM_MODEL")
-		out, _ := cmd.CombinedOutput()
+		out, runErr := cmd.CombinedOutput()
+		requireExitCode(t, runErr, 2, string(out))
+		if mock.received() == "" {
+			t.Fatalf("mock LLM received no request (output: %s)", truncate(string(out), 400))
+		}
 
 		data, err := os.ReadFile(auditPath)
 		if err != nil {
@@ -361,4 +369,22 @@ func truncate(s string, n int) string {
 		return s
 	}
 	return s[:n] + "…"
+}
+
+// requireExitCode fails the test unless the scan exited with the given code.
+// A FAIL verdict must exit 2 (engine.ExitCodeForVerdict); any other status
+// means the binary never reached the verdict path and the assertions would
+// pass vacuously.
+func requireExitCode(t *testing.T, runErr error, want int, out string) {
+	t.Helper()
+	if runErr == nil {
+		t.Fatalf("scan exited 0, want %d (output: %s)", want, truncate(out, 400))
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(runErr, &exitErr) {
+		t.Fatalf("scan failed to run: %v (output: %s)", runErr, truncate(out, 400))
+	}
+	if exitErr.ExitCode() != want {
+		t.Fatalf("scan exit code = %d, want %d (output: %s)", exitErr.ExitCode(), want, truncate(out, 400))
+	}
 }

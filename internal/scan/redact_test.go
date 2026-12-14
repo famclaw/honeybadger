@@ -50,6 +50,8 @@ func TestRedactSpan(t *testing.T) {
 func TestReplaceSpans(t *testing.T) {
 	s1 := "FIRST" + "SECRETaaaabbbbccccdddd"
 	s2 := "SECOND" + "SECRETaaaabbbbccccdddd"
+	shortSpan := "CRED" + "aaaaaaaa"           // nested inside longSpan
+	longSpan := shortSpan + "bbbbbbbbEXTRAEND" // contains shortSpan as a prefix
 	tests := []struct {
 		name  string
 		text  string
@@ -73,6 +75,18 @@ func TestReplaceSpans(t *testing.T) {
 			text:  "plain text",
 			spans: nil,
 			want:  "plain text",
+		},
+		{
+			name:  "nested spans leave no residue (longest wins regardless of order)",
+			text:  "token=" + longSpan + " end",
+			spans: []string{shortSpan, longSpan},
+			want:  "token=[REDACTED] end",
+		},
+		{
+			name:  "nested spans in reverse span order",
+			text:  "token=" + longSpan + " end",
+			spans: []string{longSpan, shortSpan},
+			want:  "token=[REDACTED] end",
 		},
 	}
 	for _, tt := range tests {
@@ -134,6 +148,21 @@ func TestSanitizeSecrets(t *testing.T) {
 			spans:        nil,
 			wantContains: []string{"Finding at CRITICAL severity meets or exceeds HIGH threshold"},
 			wantOmits:    nil,
+		},
+		{
+			name: "preserves pure-hex runs (commit SHAs, digests)",
+			text: "fixed in abc123def4567890abc123def4567890abc123def and sha256:" +
+				"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+			spans:        nil,
+			wantContains: []string{"abc123def4567890abc123def4567890abc123def", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"},
+			wantOmits:    nil,
+		},
+		{
+			name:         "still masks non-hex long runs even when hex runs are present",
+			text:         "run " + longRun + " sha abc123def4567890abc123def4567890abc123def",
+			spans:        nil,
+			wantContains: []string{"*", "abc123def4567890abc123def4567890abc123def"},
+			wantOmits:    []string{longRun},
 		},
 	}
 	for _, tt := range tests {

@@ -127,14 +127,15 @@ func AssembleLLMPrompt(repo *fetch.Repo, findings []scan.Finding, opts LLMOption
 
 	// Redact detected secret spans before source content leaves the process:
 	// spans carried on the findings themselves plus any extra spans supplied
-	// by the caller (e.g. from suppressed findings).
+	// by the caller (e.g. from suppressed findings). Applied once to the
+	// assembled prompt so the header's findings JSON is covered too.
 	spans := scan.CollectSecretSpans(findings)
 	spans = append(spans, opts.RedactSpans...)
 
 	// Prioritize files for inclusion
-	sourceBlock := buildSourceBlock(repo, findings, remaining, spans)
+	sourceBlock := buildSourceBlock(repo, findings, remaining)
 
-	return fmt.Sprintf(header, sourceBlock)
+	return scan.ReplaceSpans(fmt.Sprintf(header, sourceBlock), spans)
 }
 
 // filePriority returns a priority rank (lower = higher priority).
@@ -178,7 +179,7 @@ func filePriority(path string, findingFiles map[string]bool) int {
 	return 5
 }
 
-func buildSourceBlock(repo *fetch.Repo, findings []scan.Finding, budget int, redactSpans []string) string {
+func buildSourceBlock(repo *fetch.Repo, findings []scan.Finding, budget int) string {
 	// Build set of files referenced in findings
 	findingFiles := make(map[string]bool)
 	for _, f := range findings {
@@ -206,10 +207,10 @@ func buildSourceBlock(repo *fetch.Repo, findings []scan.Finding, budget int, red
 	var buf strings.Builder
 	used := 0
 	for _, e := range entries {
-		// Strip detected secret spans so raw credentials never reach the
-		// external LLM endpoint, even for files prioritized by findings.
-		content := scan.ReplaceSpans(string(repo.Files[e.path]), redactSpans)
-		block := fmt.Sprintf("=== %s ===\n%s\n", e.path, content)
+		// Budget-check against raw content so files that cannot fit are
+		// skipped without redaction work; the assembled prompt is redacted
+		// once in AssembleLLMPrompt, which only shrinks content.
+		block := fmt.Sprintf("=== %s ===\n%s\n", e.path, string(repo.Files[e.path]))
 		if used+len(block) > budget {
 			// Try to include at least the filename
 			if used+len(e.path)+20 < budget {

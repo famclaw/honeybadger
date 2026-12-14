@@ -469,6 +469,12 @@ func run(cfg runConfig) (int, error) {
 				fmt.Fprintf(os.Stderr, "warning: failed to write progress: %v\n", err)
 			}
 		} else if v != nil {
+			// Sanitize model-derived text in place: an escalating response that
+			// repeats a detected credential must not persist or emit it verbatim
+			// through any consumer of the verdict object (including the -db JSONL
+			// audit record).
+			v.Reasoning = scan.SanitizeSecrets(v.Reasoning, secretSpans)
+			v.KeyFinding = scan.SanitizeSecrets(v.KeyFinding, secretSpans)
 			llmVerdict = v
 			llmUsed = true
 		}
@@ -478,14 +484,6 @@ func run(cfg runConfig) (int, error) {
 	scannerNames := engine.BuildScannerNames(scanOpts)
 	checkResults := engine.NewCheckResultsFromErrors(scannerNames, runtimeErrors)
 	verdict, reasoning, keyFinding := engine.ComputeVerdictWithCheckStatus(allFindings, paranoia, llmVerdict, checkResults)
-
-	// Sanitize model-derived text: an escalating response that repeats a
-	// detected credential must not persist or emit it verbatim in the
-	// reasoning or key finding (including the -db JSONL audit record).
-	if llmVerdict != nil {
-		reasoning = scan.SanitizeSecrets(reasoning, secretSpans)
-		keyFinding = scan.SanitizeSecrets(keyFinding, secretSpans)
-	}
 
 	// sourceDigest is the SHA256 of the fetched repository content — the
 	// same value --installed-sha compares against — recorded in the audit

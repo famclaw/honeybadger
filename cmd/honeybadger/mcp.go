@@ -241,6 +241,11 @@ func runScan(ctx context.Context, repoURL, paranoiaStr, installedSHA, installedT
 		prompt := report.AssembleLLMPrompt(repo, allFindings, llmOpts)
 		v, err := report.CallLLM(llmCtx, prompt, llmEndpoint, llmKey, llmModel)
 		if err == nil && v != nil {
+			// Sanitize model-derived text in place so an escalating response that
+			// repeats a detected credential cannot emit it verbatim through any
+			// consumer of the verdict object.
+			v.Reasoning = scan.SanitizeSecrets(v.Reasoning, secretSpans)
+			v.KeyFinding = scan.SanitizeSecrets(v.KeyFinding, secretSpans)
 			llmVerdict = v
 			llmUsed = true
 		}
@@ -250,13 +255,6 @@ func runScan(ctx context.Context, repoURL, paranoiaStr, installedSHA, installedT
 	scannerNames := engine.BuildScannerNames(scanOpts)
 	checkResults := engine.NewCheckResultsFromErrors(scannerNames, runtimeErrors)
 	verdict, reasoning, keyFinding := engine.ComputeVerdictWithCheckStatus(allFindings, paranoia, llmVerdict, checkResults)
-
-	// Sanitize model-derived text so an escalating response that repeats a
-	// detected credential cannot emit it verbatim.
-	if llmVerdict != nil {
-		reasoning = scan.SanitizeSecrets(reasoning, secretSpans)
-		keyFinding = scan.SanitizeSecrets(keyFinding, secretSpans)
-	}
 
 	// 8. Count findings by severity
 	findingCounts := map[string]int{

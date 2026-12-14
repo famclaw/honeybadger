@@ -126,6 +126,10 @@ func Redact(s string, maxLen int) string {
 
 // maskLongRuns replaces alphanumeric runs of 30 characters or more with
 // asterisks, keeping the first 4 and last 4 characters of each run.
+// Pure-hex runs are left intact: at that length they are almost always
+// git SHAs, content digests, or checksums rather than credentials, and
+// masking them needlessly degrades the audit trail. Detected secrets are
+// redacted by exact span before this runs regardless of shape.
 func maskLongRuns(s string) string {
 	result := []byte(s)
 	i := 0
@@ -136,7 +140,7 @@ func maskLongRuns(s string) string {
 			i++
 		}
 		runLen := i - start
-		if runLen >= 30 {
+		if runLen >= 30 && !isHexRun(result[start:i]) {
 			// Replace middle with asterisks, keep first 4 and last 4
 			keep := 4
 			replaced := make([]byte, 0, len(result))
@@ -157,6 +161,15 @@ func maskLongRuns(s string) string {
 
 func isAlphaNumOrPlus(b byte) bool {
 	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '+' || b == '/'
+}
+
+func isHexRun(b []byte) bool {
+	for _, c := range b {
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F') {
+			return false
+		}
+	}
+	return true
 }
 
 // EditDistance computes the Levenshtein distance between two strings.
