@@ -163,10 +163,12 @@ func TestIndexArchiveEntries_StrayRootEntryVetoesStripping(t *testing.T) {
 }
 
 func TestIndexArchiveEntries_SubPathMatchesWrapperFormWhenStrayVetoesStripping(t *testing.T) {
-	// A stray root-level entry vetoes stripping, so keys keep their stored
-	// prefix. A SubPath written against the wrapper-relative layout must
-	// still select the entry it names: matching only the stripped form
-	// degraded a clean --path sub/ scan to the archive-empty warning.
+	// A stray root-level entry vetoes stripping, so keys would keep their
+	// stored prefix. A SubPath written against the wrapper-relative layout
+	// must still select the entry it names: matching only the stripped form
+	// degraded a clean --path sub/ scan to the archive-empty warning. The
+	// selection's view is also the keying view: the entry is indexed under
+	// its wrapper-relative key, so path-anchored consumers match.
 	entries := []archiveEntry{
 		{name: "repo-main/sub/a.txt", content: []byte("in")},
 		{name: "repo-main/other/b.txt", content: []byte("out")},
@@ -179,8 +181,36 @@ func TestIndexArchiveEntries_SubPathMatchesWrapperFormWhenStrayVetoesStripping(t
 	if scope.selected != 1 {
 		t.Errorf("scope = %+v, want selected=1", scope)
 	}
+	if _, ok := files["sub/a.txt"]; !ok {
+		t.Errorf("wrapper-form selection missing wrapper-relative key sub/a.txt; keys = %v", keysOf(files))
+	}
+	if _, ok := files["repo-main/sub/a.txt"]; ok {
+		t.Errorf("stored key kept despite wrapper-form selection; keys = %v", keysOf(files))
+	}
+	if len(files) != 1 {
+		t.Errorf("subPath filter leaked entries: %v", keysOf(files))
+	}
+}
+
+func TestIndexArchiveEntries_SubPathMatchesStoredFormWhenStrayVetoesStripping(t *testing.T) {
+	// A SubPath written against the stored layout keeps selecting the entry
+	// and keying it under its stored path: the keying view follows the form
+	// the selection was written against, and the stray veto still prevents
+	// any flat key from being created.
+	entries := []archiveEntry{
+		{name: "repo-main/sub/a.txt", content: []byte("in")},
+		{name: "repo-main/other/b.txt", content: []byte("out")},
+		{name: ".gitattributes", content: []byte("*.md text")},
+	}
+	files, scope, err := indexArchiveEntries(entries, "repo-main/sub/")
+	if err != nil {
+		t.Fatalf("indexArchiveEntries: %v", err)
+	}
+	if scope.selected != 1 {
+		t.Errorf("scope = %+v, want selected=1", scope)
+	}
 	if _, ok := files["repo-main/sub/a.txt"]; !ok {
-		t.Errorf("wrapper-form selection missing repo-main/sub/a.txt; keys = %v", keysOf(files))
+		t.Errorf("stored-form selection missing repo-main/sub/a.txt; keys = %v", keysOf(files))
 	}
 	if len(files) != 1 {
 		t.Errorf("subPath filter leaked entries: %v", keysOf(files))
