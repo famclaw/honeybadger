@@ -408,6 +408,77 @@ func TestCLI_OperatorIgnoreFilePinsTrust(t *testing.T) {
 	}
 }
 
+// Regression: the operator --tool-manifest and --tool-baseline are part of
+// the audit trust fingerprint. They change what the mcptool scanner
+// analyzes (which tool definitions are checked, which removed tools count
+// as rug-pull) without changing the scanner list, so a PASS recorded under
+// one tool input must not authorize an invocation under a different one
+// (or under none).
+func TestCLI_ToolInputsPinTrust(t *testing.T) {
+	dir := testfixture.WriteToDir(t, testfixture.CleanRepo())
+	dbPath := filepath.Join(t.TempDir(), "audit.jsonl")
+	installedSHA := engine.ComputeRepoHash(testfixture.CleanRepo())
+	manifestPath := filepath.Join(t.TempDir(), "manifest.json")
+	if err := os.WriteFile(manifestPath, []byte(`{"tools":[]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	baselinePath := filepath.Join(t.TempDir(), "baseline.json")
+	if err := os.WriteFile(baselinePath, []byte(`{"tools":[]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Run 1: full scan under the tool baseline records a pinned PASS.
+	cmd1 := exec.Command(testBinary, "scan", dir,
+		"--db", dbPath,
+		"--tool-baseline", baselinePath,
+		"--paranoia", "family", "--format", "ndjson", "--offline")
+	out1, _ := cmd1.CombinedOutput()
+	if verdict, _ := findResultEvent(t, out1)["verdict"].(string); verdict != "PASS" {
+		t.Fatalf("run1 verdict = %q, want PASS\n%s", verdict, out1)
+	}
+
+	// Run 2: same digest but no baseline => trust must not fire; the full
+	// scan runs (clean repo still PASSes, without reuse).
+	cmd2 := exec.Command(testBinary, "scan", dir,
+		"--db", dbPath,
+		"--installed-sha", installedSHA,
+		"--paranoia", "family", "--format", "ndjson", "--offline")
+	out2, _ := cmd2.CombinedOutput()
+	result2 := findResultEvent(t, out2)
+	if reasoning, _ := result2["reasoning"].(string); strings.Contains(reasoning, "trusted prior PASS record") {
+		t.Errorf("PASS reused across a missing tool baseline: %q\n%s", reasoning, out2)
+	}
+
+	// Run 3: same baseline => trust fires and reuse is cited.
+	cmd3 := exec.Command(testBinary, "scan", dir,
+		"--db", dbPath,
+		"--tool-baseline", baselinePath,
+		"--installed-sha", installedSHA,
+		"--paranoia", "family", "--format", "ndjson", "--offline")
+	out3, _ := cmd3.CombinedOutput()
+	result3 := findResultEvent(t, out3)
+	if reasoning, _ := result3["reasoning"].(string); !strings.Contains(reasoning, "trusted prior PASS record") {
+		t.Errorf("same tool baseline did not anchor reuse: %q\n%s", reasoning, out3)
+	}
+	if exit := cmd3.ProcessState.ExitCode(); exit != 0 {
+		t.Errorf("reuse exit = %d, want 0\n%s", exit, out3)
+	}
+
+	// Run 4: the recorded PASS was written under a baseline, so an
+	// invocation supplying a tool manifest instead (a different digest
+	// pin) must not reuse it either.
+	cmd4 := exec.Command(testBinary, "scan", dir,
+		"--db", dbPath,
+		"--tool-manifest", manifestPath,
+		"--installed-sha", installedSHA,
+		"--paranoia", "family", "--format", "ndjson", "--offline")
+	out4, _ := cmd4.CombinedOutput()
+	result4 := findResultEvent(t, out4)
+	if reasoning, _ := result4["reasoning"].(string); strings.Contains(reasoning, "trusted prior PASS record") {
+		t.Errorf("PASS recorded under a tool baseline anchored a manifest invocation: %q\n%s", reasoning, out4)
+	}
+}
+
 // Regression: the trust query's expected-check set must be derived from the
 // same options object the real scan runs with, and a recorded PASS that is
 // missing any expected check must not anchor reuse.

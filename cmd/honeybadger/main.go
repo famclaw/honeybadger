@@ -336,11 +336,25 @@ func run(cfg runConfig) (int, error) {
 	// reuse. Declared here (before the shortcut) because the query needs
 	// them, and llmRequested feeds the expected-check set.
 	llmRequested := scan.AtLeast(paranoia, scan.ParanoiaFamily) && cfg.LLMEndpoint != "" && !cfg.Offline
-	operatorIgnoreDigest, iodErr := ignoreFileDigest(cfg.IgnoreFile)
+	operatorIgnoreDigest, iodErr := operatorFileDigest(cfg.IgnoreFile)
 	if iodErr != nil {
 		// Fail closed: without a digest pin, trust lookup is skipped and
 		// the full scan runs (and will surface the ignore-file error).
 		fmt.Fprintf(os.Stderr, "warning: cannot fingerprint operator ignore file: %v; audit trust lookup skipped\n", iodErr)
+	}
+	// The tool manifest and baseline change what the mcptool scanner
+	// analyzes (which tool definitions are checked, which removed tools
+	// count as rug-pull) without changing the scanner list, so their
+	// digests join the trust fingerprint: a PASS recorded under one
+	// manifest or baseline must not authorize an invocation under a
+	// different one (or under none).
+	toolManifestDigest, tmdErr := operatorFileDigest(cfg.ToolManifest)
+	if tmdErr != nil {
+		fmt.Fprintf(os.Stderr, "warning: cannot fingerprint tool manifest: %v; audit trust lookup skipped\n", tmdErr)
+	}
+	toolBaselineDigest, tbdErr := operatorFileDigest(cfg.ToolBaseline)
+	if tbdErr != nil {
+		fmt.Fprintf(os.Stderr, "warning: cannot fingerprint tool baseline: %v; audit trust lookup skipped\n", tbdErr)
 	}
 	expectedChecks := engine.BuildScannerNames(scanOpts)
 	if llmRequested {
@@ -354,9 +368,9 @@ func run(cfg runConfig) (int, error) {
 	// shortcut fires only when the audit DB holds a complete PASS record
 	// for this exact source content under the same policy (paranoia +
 	// rules digest + trust decision + network tier + operator ignore-file
-	// digest + expected check coverage). Without a trusted record the full
-	// scan runs — fail-closed.
-	if cfg.InstalledSHA != "" && !cfg.Force && iodErr == nil {
+	// digest + tool manifest/baseline digests + expected check coverage).
+	// Without a trusted record the full scan runs — fail-closed.
+	if cfg.InstalledSHA != "" && !cfg.Force && iodErr == nil && tmdErr == nil && tbdErr == nil {
 		archiveHash := engine.ComputeRepoHash(repo)
 		if archiveHash == cfg.InstalledSHA && cfg.DBPath != "" {
 			trusted, terr := store.FindTrustedPass(cfg.DBPath, store.TrustQuery{
@@ -366,6 +380,8 @@ func run(cfg runConfig) (int, error) {
 				PolicyTrusted:        trustTargetIgnore,
 				Tier:                 tier,
 				OperatorIgnoreDigest: operatorIgnoreDigest,
+				ToolManifestDigest:   toolManifestDigest,
+				ToolBaselineDigest:   toolBaselineDigest,
 				ExpectedChecks:       expectedChecks,
 			})
 			if terr != nil {
@@ -376,7 +392,7 @@ func run(cfg runConfig) (int, error) {
 				// event: a consumer gating on parsed result events must
 				// never see an unqualified PASS for an invocation that
 				// could not leave a receipt in the audit DB.
-				receipt := store.NewReuseReceipt(archiveHash, rulesDigest, effectiveParanoia, trustTargetIgnore, tier, operatorIgnoreDigest, trusted.ScannedAt, time.Now().UTC().Format(time.RFC3339))
+				receipt := store.NewReuseReceipt(archiveHash, rulesDigest, effectiveParanoia, trustTargetIgnore, tier, operatorIgnoreDigest, toolManifestDigest, toolBaselineDigest, trusted.ScannedAt, time.Now().UTC().Format(time.RFC3339))
 				if err := store.WriteAudit(cfg.DBPath, receipt); err != nil {
 					fmt.Fprintf(os.Stderr, "warning: audit write failed: %v\n", err)
 					return 1, nil
@@ -649,6 +665,8 @@ func run(cfg runConfig) (int, error) {
 			rulesDigest,
 			cfg.RulesDir,
 			operatorIgnoreDigest,
+			toolManifestDigest,
+			toolBaselineDigest,
 			trustTargetIgnore,
 			suppressedCount,
 			outcome.Applied, outcome.Ignored,
@@ -749,13 +767,14 @@ func ignorePolicyLoadError(operatorFile string, err error) error {
 			"Underlying error: %w", operatorFile, err)
 }
 
-// ignoreFileDigest returns the SHA256 of the operator-supplied ignore file
-// content, or "" when no file is supplied. The digest pins the operator
-// suppression policy into the audit trust query: a PASS recorded under one
-// operator policy must not authorize an invocation under a different one
-// (or under none). An unreadable file is an error — the caller fails closed
-// by skipping the trust lookup and running the full scan.
-func ignoreFileDigest(path string) (string, error) {
+// operatorFileDigest returns the SHA256 of an operator-supplied file's
+// content (--ignore-file, --tool-manifest, --tool-baseline), or "" when no
+// file is supplied. The digest pins operator input into the audit trust
+// query: a PASS recorded under one operator input must not authorize an
+// invocation under a different one (or under none). An unreadable file is
+// an error — the caller fails closed by skipping the trust lookup and
+// running the full scan.
+func operatorFileDigest(path string) (string, error) {
 	if path == "" {
 		return "", nil
 	}

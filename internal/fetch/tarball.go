@@ -128,6 +128,18 @@ func (l *LocalFetcher) Fetch(ctx context.Context, path string, opts FetchOptions
 			return nil
 		}
 
+		// Only regular files are scannable repo content. Symlinks
+		// (broken, pointing at a directory, or pointing outside the
+		// tree), sockets, FIFOs, and devices have no readable in-repo
+		// content of their own: warning on their open/read failures
+		// would degrade verdicts for legitimate repos (dotfiles,
+		// monorepo cross-links, vendored trees), and opening a FIFO
+		// can block. In-tree symlink targets are walked as regular
+		// files in their own right, so no repo content is lost.
+		if !info.Mode().IsRegular() {
+			return nil
+		}
+
 		if isBinaryExtension(fpath) {
 			return nil
 		}

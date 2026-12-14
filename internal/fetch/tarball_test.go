@@ -178,13 +178,16 @@ func TestIndexArchiveEntries_BinaryOnlyCountsAsSelected(t *testing.T) {
 }
 
 func TestLocalFetcher_UnreadableFileYieldsCoverageWarning(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("running as root: 0o000 file is still readable")
+	}
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "readable.txt"), []byte("fine"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	// A broken symlink is unreadable for any user, root included.
-	if err := os.Symlink(filepath.Join(dir, "does-not-exist"), filepath.Join(dir, "broken-link.txt")); err != nil {
-		t.Skipf("symlinks unavailable: %v", err)
+	// A regular file with mode 0o000 fails to open for a non-root user.
+	if err := os.WriteFile(filepath.Join(dir, "locked.txt"), []byte("secret"), 0o000); err != nil {
+		t.Fatal(err)
 	}
 
 	repo, err := (&LocalFetcher{}).Fetch(context.Background(), dir, FetchOptions{})
@@ -196,12 +199,63 @@ func TestLocalFetcher_UnreadableFileYieldsCoverageWarning(t *testing.T) {
 	}
 	var found bool
 	for _, w := range repo.CoverageWarnings {
-		if w.Type == "coverage-incomplete" && filepath.Base(w.File) == "broken-link.txt" {
+		if w.Type == "coverage-incomplete" && filepath.Base(w.File) == "locked.txt" {
 			found = true
 		}
 	}
 	if !found {
 		t.Errorf("no coverage-incomplete warning for unreadable file; warnings = %+v", repo.CoverageWarnings)
+	}
+}
+
+// Non-regular entries (broken symlinks, symlinks to directories, symlinks to
+// readable files, sockets, FIFOs) are not scannable source content and must
+// not produce coverage warnings — a repo that legitimately contains symlinks
+// would otherwise be degraded to INCOMPLETE/WARN with nothing unscanned.
+func TestLocalFetcher_SymlinksDoNotWarn(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "real.txt"), []byte("fine"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sub := filepath.Join(dir, "subdir")
+	if err := os.Mkdir(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sub, "target.txt"), []byte("linked"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	links := []string{
+		filepath.Join(dir, "broken-link.txt"), // points at nothing
+		filepath.Join(dir, "dir-link"),        // points at a directory
+		filepath.Join(dir, "file-link.txt"),   // points at a readable file
+	}
+	for _, l := range links {
+		target := dir
+		switch filepath.Base(l) {
+		case "broken-link.txt":
+			target = filepath.Join(dir, "does-not-exist")
+		case "file-link.txt":
+			target = filepath.Join(sub, "target.txt")
+		}
+		if err := os.Symlink(target, l); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+	}
+
+	repo, err := (&LocalFetcher{}).Fetch(context.Background(), dir, FetchOptions{})
+	if err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+	if len(repo.CoverageWarnings) != 0 {
+		t.Errorf("symlinks produced coverage warnings: %+v", repo.CoverageWarnings)
+	}
+	if _, ok := repo.Files["real.txt"]; !ok {
+		t.Errorf("regular file missing; keys = %v", keysOf(repo.Files))
+	}
+	for name, content := range repo.Files {
+		if strings.Contains(name, "link") {
+			t.Errorf("non-regular entry %q was scanned as %q", name, content)
+		}
 	}
 }
 
