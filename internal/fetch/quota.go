@@ -225,6 +225,40 @@ func pruneStaleCache(cacheDir, owner, repo, sha string) {
 	}
 }
 
+// pruneExpiredCache sweeps the whole cache and removes entries older than
+// cacheEntryTTL, so content for repos that are never rescanned does not
+// persist indefinitely. Directories left empty by the sweep are removed.
+func pruneExpiredCache(cacheDir string) {
+	pruneExpiredDir(filepath.Join(cacheDir, "github"))
+}
+
+// pruneExpiredDir removes expired entries under dir and reports whether the
+// directory is empty afterwards so the caller can remove it too.
+func pruneExpiredDir(dir string) bool {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	cutoff := time.Now().Add(-cacheEntryTTL)
+	for _, e := range entries {
+		p := filepath.Join(dir, e.Name())
+		if e.IsDir() {
+			if pruneExpiredDir(p) {
+				os.Remove(p)
+			}
+			continue
+		}
+		if info, err := e.Info(); err == nil && info.ModTime().Before(cutoff) {
+			os.Remove(p)
+		}
+	}
+	rest, err := os.ReadDir(dir)
+	if err == nil && len(rest) == 0 {
+		return true
+	}
+	return false
+}
+
 // AuthModeNote returns a user-facing note about the GitHub API auth mode in
 // effect. It never contains the token itself — only whether one is active and
 // the quota tiers GitHub enforces.

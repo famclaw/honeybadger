@@ -171,6 +171,12 @@ func (g *GitHubFetcher) Fetch(ctx context.Context, url string, opts FetchOptions
 	// content is pinned to an immutable commit SHA, files already fetched in
 	// an earlier run are served from cache instead of re-issuing API requests.
 	cacheEnabled := cacheDir != "" && sha != ""
+	if cacheEnabled {
+		// Enforce retention up front so entries for abandoned repos do not
+		// persist indefinitely; expired entries are also rejected lazily on
+		// load.
+		pruneExpiredCache(cacheDir)
+	}
 
 	quotaStop := false
 	for _, cand := range candidates {
@@ -180,11 +186,13 @@ func (g *GitHubFetcher) Fetch(ctx context.Context, url string, opts FetchOptions
 		}
 		if cacheEnabled {
 			if cached, err := loadCachedFile(cacheDir, owner, repoName, sha, path); err == nil {
-				// A cache hit is trusted only when it matches the git blob SHA
-				// the tree reports for this commit. A mismatch means the entry
-				// on disk is corrupted or pre-seeded: drop it and re-fetch so
-				// sanitized content can never be scanned as clean.
-				if cand.sha == "" || gitBlobSHA(cached) == cand.sha {
+				// Fail-closed cache trust: a hit is used only when it matches
+				// the git blob SHA the tree reports for this commit. A missing
+				// SHA or a mismatch means the entry cannot be verified
+				// (corrupted, pre-seeded, or an API that omitted the SHA):
+				// drop it and re-fetch so sanitized content is never scanned
+				// as clean.
+				if cand.sha != "" && gitBlobSHA(cached) == cand.sha {
 					repo.Files[path] = cached
 					continue
 				}

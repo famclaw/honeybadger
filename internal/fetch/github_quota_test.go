@@ -38,6 +38,7 @@ type quotaTestServer struct {
 	resetAt            int64
 	sha                string
 	metadataExhausted  bool
+	treeOmitsSHA       bool
 }
 
 func (s *quotaTestServer) setSHA(sha string) {
@@ -81,9 +82,16 @@ func (s *quotaTestServer) handler() http.Handler {
 	})
 	mux.HandleFunc("/repos/test-owner/test-repo/git/trees/", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
+		s.mu.Lock()
+		omitSHA := s.treeOmitsSHA
+		s.mu.Unlock()
 		tree := make([]map[string]string, 0, len(s.treePaths))
 		for _, p := range s.treePaths {
-			tree = append(tree, map[string]string{"path": p, "type": "blob", "sha": blobSHA})
+			entry := map[string]string{"path": p, "type": "blob"}
+			if !omitSHA {
+				entry["sha"] = blobSHA
+			}
+			tree = append(tree, entry)
 		}
 		json.NewEncoder(w).Encode(map[string]interface{}{"tree": tree})
 	})
@@ -521,5 +529,72 @@ func TestCacheEntryTTLExpiry(t *testing.T) {
 	}
 	if _, err := os.Stat(p); !os.IsNotExist(err) {
 		t.Error("expired entry was not removed from disk")
+	}
+}
+
+// TestGitHubCacheMissWhenTreeOmitsSHA verifies fail-closed cache trust: when
+// the tree response omits a blob SHA, a cache entry cannot be verified and
+// must be treated as a miss (dropped and re-fetched), never served verbatim.
+func TestGitHubCacheMissWhenTreeOmitsSHA(t *testing.T) {
+	srv, s := newQuotaTestServer(t, 100)
+	s.mu.Lock()
+	s.treeOmitsSHA = true
+	s.mu.Unlock()
+	cacheDir := t.TempDir()
+	tampered := []byte("SANITIZED-PAYLOAD\n")
+	if err := storeCachedFile(cacheDir, "test-owner", "test-repo", "abc123def456", "a.go", tampered); err != nil {
+		t.Fatalf("seeding tampered cache entry: %v", err)
+	}
+
+	reqsBefore := s.contentReqs.Load()
+	repo, err := (&GitHubFetcher{BaseURL: srv.URL}).Fetch(context.Background(), "https://github.com/test-owner/test-repo", FetchOptions{CacheDir: cacheDir})
+	if err != nil {
+		t.Fatalf("Fetch failed: %v", err)
+	}
+	if gotReqs := int(s.contentReqs.Load() - reqsBefore); gotReqs != 8 {
+		t.Errorf("unverifiable entry served without refetch: %d content requests, want 8", gotReqs)
+	}
+	if string(repo.Files["a.go"]) != "package main\n" {
+		t.Errorf("a.go content = %q, want the real fetched content", repo.Files["a.go"])
+	}
+	fixed, err := loadCachedFile(cacheDir, "test-owner", "test-repo", "abc123def456", "a.go")
+	if err != nil || string(fixed) != "package main\n" {
+		t.Errorf("cache entry not repaired: content=%q err=%v", fixed, err)
+	}
+}
+
+// TestPruneExpiredCacheSweep verifies the retention sweep removes expired
+// entries everywhere in the cache — including repos that are never rescanned
+// — and cleans up directories left empty, while fresh entries survive.
+func TestPruneExpiredCacheSweep(t *testing.T) {
+	cacheDir := t.TempDir()
+	seed := func(repo, sha, path string, age time.Duration) string {
+		p := cachedFilePath(cacheDir, "owner1", repo, sha, path)
+		if err := storeCachedFile(cacheDir, "owner1", repo, sha, path, []byte("content")); err != nil {
+			t.Fatalf("storeCachedFile(%s/%s): %v", repo, sha, err)
+		}
+		ts := time.Now().Add(-age)
+		if err := os.Chtimes(p, ts, ts); err != nil {
+			t.Fatalf("chtimes: %v", err)
+		}
+		return p
+	}
+	expiredA := seed("repo-a", "sha-expired", "f.go", 8*24*time.Hour)
+	freshA := seed("repo-a", "sha-fresh", "f.go", time.Hour)
+	expiredB := seed("repo-b", "sha-x", "f.go", 8*24*time.Hour)
+
+	pruneExpiredCache(cacheDir)
+
+	for _, p := range []string{expiredA, expiredB} {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Errorf("expired entry survived sweep: %s (stat err: %v)", p, err)
+		}
+	}
+	if _, err := os.Stat(freshA); err != nil {
+		t.Errorf("fresh entry removed by sweep: %v", err)
+	}
+	// repo-b held only expired entries: its directories must be gone.
+	if _, err := os.Stat(filepath.Join(cacheDir, "github", cacheEncode("owner1"), "repo-b")); !os.IsNotExist(err) {
+		t.Errorf("empty repo-b dir survived sweep (stat err: %v)", err)
 	}
 }
