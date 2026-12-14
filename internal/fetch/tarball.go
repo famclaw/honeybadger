@@ -392,21 +392,20 @@ func extractZip(data []byte, subPath string) (map[string][]byte, archiveScope, [
 	return files, scope, warnings, nil
 }
 
-// commonRoot returns the top-level directory prefix ("dir/") shared by all
-// entries that carry one, or "" when directory-bearing entries disagree or
-// none exist. Entries without a top-level directory (stray root-level files
-// such as .gitattributes) do not vote and keep their stored paths, so a
-// single stray no longer disables stripping for the whole archive.
-// Disagreement between top-level directories strips nothing: plurality
-// stripping would rewrite some entries' paths while leaving others at their
-// stored paths, so downstream consumers classifying by path would see
-// inconsistent roots.
+// commonRoot returns the top-level directory prefix ("dir/") when every
+// entry carries the same first component (the "<repo>-<ref>/" wrapper
+// layout), or "" otherwise. Any entry without a top-level directory (a
+// root-level file such as README.md or .gitattributes) is evidence that the
+// archive has no wrapper root, so stripping is skipped archive-wide: a flat
+// tree must never be flattened onto wrapper-relative keys, which would move
+// root-level files off the repo root, break SubPath prefix filtering, and
+// can merge distinct files onto one map key.
 func commonRoot(names []string) string {
 	root := ""
 	for _, n := range names {
 		first, rest, ok := strings.Cut(n, "/")
 		if !ok || first == "" || first == "." || first == ".." || rest == "" {
-			continue
+			return "" // root-level entry: no wrapper root exists
 		}
 		if root == "" {
 			root = first
@@ -420,54 +419,21 @@ func commonRoot(names []string) string {
 	return root + "/"
 }
 
-// stripsWouldCollideWithStrays reports whether stripping root would map an
-// entry onto the stored path of an entry that stripping does not rewrite (a
-// stray root-level entry). repo-main/README.md plus a root-level README.md
-// would otherwise merge onto one key and hard-fail the fetch on a collision
-// stripping itself created.
-func stripsWouldCollideWithStrays(names []string, root string) bool {
-	kept := make(map[string]struct{})
-	stripped := false
-	for _, n := range names {
-		if strings.HasPrefix(n, root) {
-			stripped = true
-			continue
-		}
-		kept[n] = struct{}{}
-	}
-	if !stripped {
-		return false
-	}
-	for _, n := range names {
-		if strings.HasPrefix(n, root) {
-			if _, ok := kept[strings.TrimPrefix(n, root)]; ok {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 // indexArchiveEntries maps archive entries to repo-relative paths.
 //
-// A leading "./" is normalized away, then the common root is stripped per
-// entry: when every directory-bearing entry shares one top-level directory
-// (the usual "<repo>-<ref>/" archive layout), that prefix is removed from
-// every entry carrying it, while stray root-level entries keep their stored
-// paths. Disagreement between top-level directories strips nothing, so
-// distinct files never collapse onto one map key, and stripping is skipped
-// when it would merge a stray onto a name the wrapper root already claims.
-// Entries that map to the same relative path are rejected unless their
-// content is byte-identical, so no scanned content can be silently dropped.
+// A leading "./" is normalized away, then the common root is stripped: when
+// every entry shares one top-level directory (the usual "<repo>-<ref>/"
+// archive layout), that prefix is removed. Any root-level entry — including
+// dotfiles — vetoes stripping archive-wide, so flat, wrapper-less archives
+// are never flattened onto wrapper-relative keys. Entries that map to the
+// same relative path are rejected unless their content is byte-identical, so
+// no scanned content can be silently dropped.
 func indexArchiveEntries(entries []archiveEntry, subPath string) (map[string][]byte, archiveScope, error) {
 	names := make([]string, len(entries))
 	for i, e := range entries {
 		names[i] = strings.TrimPrefix(e.name, "./")
 	}
 	root := commonRoot(names)
-	if root != "" && stripsWouldCollideWithStrays(names, root) {
-		root = ""
-	}
 	scope := archiveScope{entries: len(entries)}
 
 	files := make(map[string][]byte, len(entries))

@@ -25,7 +25,7 @@ func TestCommonRoot(t *testing.T) {
 		{"single file at root", []string{"main.go"}, ""},
 		{"single root stripped", []string{"dir/a.txt", "dir/sub/b.txt"}, "dir/"},
 		{"multi root tie kept", []string{"a/one.txt", "b/two.txt"}, ""},
-		{"stray root entry does not veto", []string{"repo-main/a.txt", "repo-main/b.txt", ".gitattributes"}, "repo-main/"},
+		{"root-level file vetoes stripping", []string{"repo-main/a.txt", "repo-main/b.txt", ".gitattributes"}, ""},
 		{"mixed roots not stripped", []string{"a/one.txt", "a/two.txt", "b/three.txt"}, ""},
 		{"dotdot root not stripped", []string{"../a.txt", "../b.txt"}, ""},
 		{"dot root not stripped", []string{"./a.txt", "./b.txt"}, ""},
@@ -132,9 +132,10 @@ func TestIndexArchiveEntries_DotPrefixedNormalized(t *testing.T) {
 	}
 }
 
-func TestIndexArchiveEntries_StrayRootEntryKeepsCommonStripping(t *testing.T) {
-	// A stray root-level entry (mixed-layout archive) must not disable
-	// stripping for the unanimous common root, nor lose its own stored path.
+func TestIndexArchiveEntries_StrayRootEntryVetoesStripping(t *testing.T) {
+	// A root-level entry (even a dotfile like .gitattributes) is evidence the
+	// archive has no wrapper root, so stripping is vetoed archive-wide:
+	// wrapper-ish paths keep their stored prefix and no flat key is created.
 	entries := []archiveEntry{
 		{name: "repo-main/README.md", content: []byte("hello")},
 		{name: "repo-main/src/app.go", content: []byte("package app")},
@@ -144,17 +145,58 @@ func TestIndexArchiveEntries_StrayRootEntryKeepsCommonStripping(t *testing.T) {
 	if err != nil {
 		t.Fatalf("indexArchiveEntries: %v", err)
 	}
-	if _, ok := files["README.md"]; !ok {
-		t.Errorf("common root not stripped; keys = %v", keysOf(files))
+	if _, ok := files["repo-main/README.md"]; !ok {
+		t.Errorf("stripping was not vetoed; keys = %v", keysOf(files))
 	}
-	if _, ok := files["src/app.go"]; !ok {
-		t.Errorf("nested path not stripped; keys = %v", keysOf(files))
+	if _, ok := files["repo-main/src/app.go"]; !ok {
+		t.Errorf("nested path lost; keys = %v", keysOf(files))
 	}
 	if _, ok := files[".gitattributes"]; !ok {
-		t.Errorf("stray root entry lost; keys = %v", keysOf(files))
+		t.Errorf("root-level entry lost; keys = %v", keysOf(files))
+	}
+	if _, ok := files["README.md"]; ok {
+		t.Errorf("flat key created despite veto; keys = %v", keysOf(files))
 	}
 	if scope.selected != 3 || scope.entries != 3 {
 		t.Errorf("scope = %+v, want selected=3 entries=3", scope)
+	}
+}
+
+func TestIndexArchiveEntries_FlatArchiveNotStripped(t *testing.T) {
+	// A wrapper-less flat archive (git-archive style): root-level files plus
+	// real subdirectories. Stripping the sole unanimous directory root would
+	// flatten src/app.go onto "app.go" and break --path src/ selection, so
+	// every entry must keep its stored path.
+	entries := []archiveEntry{
+		{name: "README.md", content: []byte("readme")},
+		{name: "Makefile", content: []byte("all:")},
+		{name: "src/app.go", content: []byte("package app")},
+		{name: "src/sub/x.go", content: []byte("package sub")},
+	}
+	files, _, err := indexArchiveEntries(entries, "")
+	if err != nil {
+		t.Fatalf("indexArchiveEntries: %v", err)
+	}
+	for _, want := range []string{"README.md", "Makefile", "src/app.go", "src/sub/x.go"} {
+		if _, ok := files[want]; !ok {
+			t.Errorf("flat archive path %q lost; keys = %v", want, keysOf(files))
+		}
+	}
+	if _, ok := files["app.go"]; ok {
+		t.Errorf("flat archive flattened onto wrapper-relative keys; keys = %v", keysOf(files))
+	}
+	files, scope, err := indexArchiveEntries(entries, "src/")
+	if err != nil {
+		t.Fatalf("indexArchiveEntries with subPath: %v", err)
+	}
+	if scope.selected != 2 {
+		t.Errorf("scope = %+v, want selected=2", scope)
+	}
+	if _, ok := files["src/app.go"]; !ok {
+		t.Errorf("subPath selection missing src/app.go; keys = %v", keysOf(files))
+	}
+	if _, ok := files["src/sub/x.go"]; !ok {
+		t.Errorf("subPath selection missing src/sub/x.go; keys = %v", keysOf(files))
 	}
 }
 
@@ -185,9 +227,8 @@ func TestIndexArchiveEntries_MixedTopLevelDirsNotStripped(t *testing.T) {
 
 func TestIndexArchiveEntries_StrippingDoesNotCreateStrayCollision(t *testing.T) {
 	// repo-main/README.md plus a root-level README.md with different bytes:
-	// stripping would merge both onto "README.md" and hard-fail the fetch on
-	// a collision stripping itself created. Stripping must be skipped so both
-	// files stay distinct and scannable.
+	// the root-level file vetoes stripping archive-wide, so both files keep
+	// distinct stored paths instead of merging onto one map key.
 	entries := []archiveEntry{
 		{name: "repo-main/README.md", content: []byte("wrapper readme")},
 		{name: "repo-main/src/app.go", content: []byte("package app")},
