@@ -41,24 +41,50 @@ func (t *TarballFetcher) Fetch(ctx context.Context, url string, opts FetchOption
 		return nil, fmt.Errorf("tarball: reading response body: %w", err)
 	}
 
-	files := make(map[string][]byte)
+	var files map[string][]byte
+	var scope archiveScope
+	var coverage []CoverageWarning
 
 	if strings.HasSuffix(url, ".zip") {
-		if err := extractZip(data, files, opts.SubPath); err != nil {
+		files, scope, coverage, err = extractZip(data, opts.SubPath)
+		if err != nil {
 			return nil, fmt.Errorf("tarball: extracting zip: %w", err)
 		}
 	} else {
 		// Assume .tar.gz / .tgz
-		if err := extractTarGz(data, files, opts.SubPath); err != nil {
+		files, scope, err = extractTarGz(data, opts.SubPath)
+		if err != nil {
 			return nil, fmt.Errorf("tarball: extracting tar.gz: %w", err)
 		}
 	}
 
+	// An archive whose selection covered no entry must not earn an
+	// unqualified PASS: the scan would run over nothing. Fail closed with a
+	// coverage warning — but only for a genuinely empty selection. Entries
+	// that exist and are legitimately out of scan scope (binary assets such
+	// as .png/.woff) are not a coverage gap and must not degrade the verdict.
+	if scope.selected == 0 {
+		message := "Archive yielded no in-scope files to scan"
+		switch {
+		case scope.entries == 0:
+			message = "Archive contained no file entries to scan (empty archive)"
+		case opts.SubPath != "":
+			message = fmt.Sprintf("SubPath %q matched no entry in the archive", opts.SubPath)
+		}
+		coverage = append(coverage, CoverageWarning{
+			Type:     "coverage-incomplete",
+			Severity: "MEDIUM",
+			Check:    "archive-empty",
+			Message:  message,
+		})
+	}
+
 	repo := &Repo{
-		URL:       url,
-		Platform:  "tarball",
-		Files:     files,
-		FetchedAt: time.Now(),
+		URL:              url,
+		Platform:         "tarball",
+		Files:            files,
+		FetchedAt:        time.Now(),
+		CoverageWarnings: coverage,
 	}
 	return repo, nil
 }
@@ -77,9 +103,23 @@ func (l *LocalFetcher) Fetch(ctx context.Context, path string, opts FetchOptions
 	}
 
 	files := make(map[string][]byte)
+	var coverage []CoverageWarning
+	seenRegular := 0
 	root := path
 	if opts.SubPath != "" {
 		root = filepath.Join(path, opts.SubPath)
+	}
+
+	// Resolve the walked root so symlink targets are compared against
+	// the real location: under a symlinked path (e.g. /tmp on macOS)
+	// every in-tree link would otherwise look out-of-tree.
+	rootReal, rerr := filepath.EvalSymlinks(root)
+	if rerr != nil {
+		if abs, aerr := filepath.Abs(root); aerr == nil {
+			rootReal = abs
+		} else {
+			rootReal = root
+		}
 	}
 
 	err = filepath.Walk(root, func(fpath string, info os.FileInfo, err error) error {
@@ -101,20 +141,88 @@ func (l *LocalFetcher) Fetch(ctx context.Context, path string, opts FetchOptions
 			return nil
 		}
 
+		if info.Mode()&os.ModeSymlink != 0 {
+			// A symlink is scannable only through its target. An
+			// in-tree target is walked as a regular file in its own
+			// right, and a broken link has no content at all, so
+			// neither loses coverage. A link resolving outside the
+			// walked root references content this scan cannot see;
+			// warn instead of dropping it silently, so surviving
+			// files do not earn a PASS while that content went
+			// unscanned.
+			target, terr := filepath.EvalSymlinks(fpath)
+			if terr == nil && !pathWithinRoot(rootReal, target) {
+				relPath, relErr := filepath.Rel(path, fpath)
+				if relErr != nil {
+					relPath = fpath
+				}
+				relPath = filepath.ToSlash(relPath)
+				coverage = append(coverage, CoverageWarning{
+					Type:     "coverage-incomplete",
+					Severity: "MEDIUM",
+					Check:    "local-symlink",
+					File:     relPath,
+					Message:  fmt.Sprintf("Symlink %s points outside the scanned tree and its target was not scanned", relPath),
+				})
+			}
+			return nil
+		}
+
+		// Only regular files are scannable repo content. Sockets,
+		// FIFOs, and devices have no readable in-repo content of
+		// their own: warning on their open/read failures would
+		// degrade verdicts for legitimate repos, and opening a FIFO
+		// can block.
+		if !info.Mode().IsRegular() {
+			return nil
+		}
+		// Every regular file counts toward coverage even when its content
+		// ends up out of scan scope (binary assets): a file that exists is
+		// not an empty walk.
+		seenRegular++
+
 		if isBinaryExtension(fpath) {
 			return nil
 		}
 
-		// Check first 512 bytes for null bytes (binary detection)
+		relPath, relErr := filepath.Rel(path, fpath)
+		if relErr != nil {
+			relPath = fpath
+		}
+		// Normalize to forward slashes
+		relPath = filepath.ToSlash(relPath)
+
+		// An in-scope file that cannot be opened or read makes the scan
+		// coverage-incomplete. Report it as a coverage warning instead of
+		// skipping silently: surviving files must not earn a PASS while an
+		// in-scope file went unscanned.
+		unreadable := func(cause error) {
+			coverage = append(coverage, CoverageWarning{
+				Type:     "coverage-incomplete",
+				Severity: "MEDIUM",
+				Check:    "local-read",
+				File:     relPath,
+				Message:  fmt.Sprintf("File %s could not be read and was not scanned: %v", relPath, cause),
+			})
+		}
+
+		// Check first 512 bytes for null bytes (binary detection).
+		// The header read re-opens the file below, so close eagerly
+		// rather than deferring: a descriptor held across the
+		// re-read would be one more fd than the walk needs.
 		f, err := os.Open(fpath)
 		if err != nil {
-			return nil // skip unreadable files
+			unreadable(err)
+			return nil
 		}
-		defer f.Close()
-
 		header := make([]byte, 512)
-		n, err := f.Read(header)
-		if err != nil && err != io.EOF {
+		n, readErr := f.Read(header)
+		// The full content is re-read below, so a close failure here
+		// does not affect scan coverage; closing eagerly keeps the
+		// walk from holding a descriptor per file.
+		_ = f.Close()
+		if readErr != nil && readErr != io.EOF {
+			unreadable(readErr)
 			return nil
 		}
 		if containsNullByte(header[:n]) {
@@ -124,20 +232,33 @@ func (l *LocalFetcher) Fetch(ctx context.Context, path string, opts FetchOptions
 		// Re-read the full file
 		content, err := os.ReadFile(fpath)
 		if err != nil {
+			unreadable(err)
 			return nil
 		}
 
-		relPath, err := filepath.Rel(path, fpath)
-		if err != nil {
-			relPath = fpath
-		}
-		// Normalize to forward slashes
-		relPath = filepath.ToSlash(relPath)
 		files[relPath] = content
 		return nil
 	})
 	if err != nil {
 		return nil, fmt.Errorf("local: walking directory: %w", err)
+	}
+
+	// A local walk that yielded no files must not earn an unqualified PASS:
+	// the scan would run over nothing. This also closes the symlinked-root
+	// path — filepath.Walk lstats the root, so a symlinked directory is
+	// never descended into and the walk covers zero files. Fail closed with
+	// a coverage warning, mirroring the archive-empty rule.
+	if seenRegular == 0 {
+		message := "Local scan yielded no in-scope files to scan"
+		if opts.SubPath != "" {
+			message = fmt.Sprintf("SubPath %q matched no file in the local directory", opts.SubPath)
+		}
+		coverage = append(coverage, CoverageWarning{
+			Type:     "coverage-incomplete",
+			Severity: "MEDIUM",
+			Check:    "local-empty",
+			Message:  message,
+		})
 	}
 
 	// Try to read HEAD SHA from .git
@@ -158,101 +279,293 @@ func (l *LocalFetcher) Fetch(ctx context.Context, path string, opts FetchOptions
 
 	dirName := filepath.Base(path)
 	repo := &Repo{
-		URL:       path,
-		Name:      dirName,
-		Platform:  "local",
-		SHA:       sha,
-		Files:     files,
-		FetchedAt: time.Now(),
+		URL:              path,
+		Name:             dirName,
+		Platform:         "local",
+		SHA:              sha,
+		Files:            files,
+		FetchedAt:        time.Now(),
+		CoverageWarnings: coverage,
 	}
 	return repo, nil
 }
 
+// archiveEntry is one regular file extracted from an archive.
+type archiveEntry struct {
+	name    string // path as stored in the archive
+	content []byte
+}
+
+// Extraction caps for fetched archives. An archive is untrusted network
+// input: without a bound, a decompression bomb could OOM the process instead
+// of degrading. Vars (not consts) so tests can lower them.
+var (
+	maxArchiveEntryBytes = int64(64) << 20  // 64 MiB per entry
+	maxArchiveTotalBytes = int64(256) << 20 // 256 MiB total expanded
+)
+
+// archiveScope records how many entries an archive selection covered, so
+// Fetch can fail closed on a genuinely empty selection without warning on
+// archives whose entries are all legitimately out of scan scope (binary).
+type archiveScope struct {
+	entries  int // regular-file entries present in the archive
+	selected int // entries covered by the SubPath selection, before binary filtering
+}
+
 // extractTarGz extracts a .tar.gz archive into the files map.
-func extractTarGz(data []byte, files map[string][]byte, subPath string) error {
+func extractTarGz(data []byte, subPath string) (map[string][]byte, archiveScope, error) {
 	gzr, err := gzip.NewReader(bytes.NewReader(data))
 	if err != nil {
-		return fmt.Errorf("creating gzip reader: %w", err)
+		return nil, archiveScope{}, fmt.Errorf("creating gzip reader: %w", err)
 	}
 	defer gzr.Close()
 
 	tr := tar.NewReader(gzr)
+	var entries []archiveEntry
+	var totalRead int64
 	for {
 		hdr, err := tr.Next()
 		if err == io.EOF {
 			break
 		}
 		if err != nil {
-			return fmt.Errorf("reading tar entry: %w", err)
+			return nil, archiveScope{}, fmt.Errorf("reading tar entry: %w", err)
 		}
 
 		if hdr.Typeflag != tar.TypeReg {
 			continue
 		}
 
-		path := hdr.Name
-		// Strip leading directory component (many archives have a top-level dir)
-		if idx := strings.Index(path, "/"); idx >= 0 {
-			path = path[idx+1:]
-		}
-
-		if isBinaryExtension(path) {
-			continue
-		}
-		if subPath != "" && !strings.HasPrefix(path, subPath) {
-			continue
-		}
-
-		content, err := io.ReadAll(tr)
+		content, err := io.ReadAll(io.LimitReader(tr, maxArchiveEntryBytes+1))
 		if err != nil {
-			return fmt.Errorf("reading file %s: %w", path, err)
+			return nil, archiveScope{}, fmt.Errorf("reading file %s: %w", hdr.Name, err)
 		}
-		if !containsNullByte(content[:min(512, len(content))]) {
-			files[path] = content
+		if int64(len(content)) > maxArchiveEntryBytes {
+			return nil, archiveScope{}, fmt.Errorf("tar entry %s exceeds %d-byte per-entry limit", hdr.Name, maxArchiveEntryBytes)
 		}
+		totalRead += int64(len(content))
+		if totalRead > maxArchiveTotalBytes {
+			return nil, archiveScope{}, fmt.Errorf("tar.gz expands beyond %d-byte total limit (possible decompression bomb)", maxArchiveTotalBytes)
+		}
+		entries = append(entries, archiveEntry{name: hdr.Name, content: content})
 	}
-	return nil
+
+	files, scope, err := indexArchiveEntries(entries, subPath)
+	if err != nil {
+		return nil, archiveScope{}, fmt.Errorf("tar.gz: %w", err)
+	}
+	return files, scope, nil
 }
 
-// extractZip extracts a .zip archive into the files map.
-func extractZip(data []byte, files map[string][]byte, subPath string) error {
+// extractZip extracts a .zip archive into the files map. Entries that cannot
+// be opened or read are reported as coverage warnings (the scan must not PASS
+// while an in-scope entry went unscanned); readable entries are indexed with
+// indexArchiveEntries.
+func extractZip(data []byte, subPath string) (map[string][]byte, archiveScope, []CoverageWarning, error) {
 	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
 	if err != nil {
-		return fmt.Errorf("creating zip reader: %w", err)
+		return nil, archiveScope{}, nil, fmt.Errorf("creating zip reader: %w", err)
 	}
 
+	var entries []archiveEntry
+	var warnings []CoverageWarning
+	var totalRead int64
 	for _, f := range zr.File {
 		if f.FileInfo().IsDir() {
 			continue
 		}
 
-		path := f.Name
-		// Strip leading directory
-		if idx := strings.Index(path, "/"); idx >= 0 {
-			path = path[idx+1:]
+		rc, err := f.Open()
+		if err != nil {
+			warnings = append(warnings, CoverageWarning{
+				Type:     "coverage-incomplete",
+				Severity: "MEDIUM",
+				Check:    "zip-entry",
+				File:     f.Name,
+				Message:  fmt.Sprintf("ZIP entry %s could not be opened and was not scanned: %v", f.Name, err),
+			})
+			continue
 		}
+		content, rerr := io.ReadAll(io.LimitReader(rc, maxArchiveEntryBytes+1))
+		rc.Close()
+		if rerr != nil {
+			warnings = append(warnings, CoverageWarning{
+				Type:     "coverage-incomplete",
+				Severity: "MEDIUM",
+				Check:    "zip-entry",
+				File:     f.Name,
+				Message:  fmt.Sprintf("ZIP entry %s could not be read and was not scanned: %v", f.Name, rerr),
+			})
+			continue
+		}
+		if int64(len(content)) > maxArchiveEntryBytes {
+			return nil, archiveScope{}, warnings, fmt.Errorf("zip entry %s exceeds %d-byte per-entry limit", f.Name, maxArchiveEntryBytes)
+		}
+		totalRead += int64(len(content))
+		if totalRead > maxArchiveTotalBytes {
+			return nil, archiveScope{}, warnings, fmt.Errorf("zip expands beyond %d-byte total limit (possible decompression bomb)", maxArchiveTotalBytes)
+		}
+		entries = append(entries, archiveEntry{name: f.Name, content: content})
+	}
 
+	files, scope, err := indexArchiveEntries(entries, subPath)
+	if err != nil {
+		return nil, archiveScope{}, warnings, err
+	}
+	return files, scope, warnings, nil
+}
+
+// commonRoot returns the top-level directory prefix ("dir/") when every
+// entry carries the same first component (the "<repo>-<ref>/" wrapper
+// layout), or "" otherwise. Any entry without a top-level directory (a
+// root-level file such as README.md or .gitattributes) is evidence that the
+// archive has no wrapper root, so stripping is skipped archive-wide: a flat
+// tree must never be flattened onto wrapper-relative keys, which would move
+// root-level files off the repo root, break SubPath prefix filtering, and
+// can merge distinct files onto one map key.
+func commonRoot(names []string) string {
+	root := ""
+	for _, n := range names {
+		first, rest, ok := strings.Cut(n, "/")
+		if !ok || first == "" || first == "." || first == ".." || rest == "" {
+			return "" // root-level entry: no wrapper root exists
+		}
+		if root == "" {
+			root = first
+		} else if root != first {
+			return ""
+		}
+	}
+	if root == "" {
+		return ""
+	}
+	return root + "/"
+}
+
+// candidateRoot returns the wrapper prefix shared by every entry that
+// carries a top-level directory, ignoring root-level strays. It exists to
+// interpret SubPath selections written against the wrapper-relative layout:
+// when a stray vetoes stripping, "--path sub/" must still select the
+// entries it names in the wrapper view instead of degrading a clean scan to
+// the archive-empty warning, and those entries are indexed under their
+// wrapper-relative keys so path-anchored consumers see the view the
+// selection was written against. Returns "" when the voting entries do not
+// agree on one first component.
+func candidateRoot(names []string) string {
+	root := ""
+	for _, n := range names {
+		first, rest, ok := strings.Cut(n, "/")
+		if !ok || first == "" || first == "." || first == ".." || rest == "" {
+			continue // root-level entry: does not vote for a candidate root
+		}
+		if root == "" {
+			root = first
+		} else if root != first {
+			return ""
+		}
+	}
+	if root == "" {
+		return ""
+	}
+	return root + "/"
+}
+
+// indexArchiveEntries maps archive entries to repo-relative paths.
+//
+// A leading "./" is normalized away, then the common root is stripped: when
+// every entry shares one top-level directory (the usual "<repo>-<ref>/"
+// archive layout), that prefix is removed. Any root-level entry — including
+// dotfiles — vetoes stripping archive-wide, so flat, wrapper-less archives
+// are never flattened onto wrapper-relative keys. A SubPath selection
+// matches either an entry's stored path or its wrapper-relative form, and
+// the key follows the form that matched: an entry selected only in wrapper
+// form is indexed under its wrapper-relative key, so keys agree with the
+// view the selection was written against and path-anchored consumers
+// (SKILL.md discovery, role classification) still match. Entries that map
+// to the same relative path are rejected unless their content is
+// byte-identical, so no scanned content can be silently dropped.
+func indexArchiveEntries(entries []archiveEntry, subPath string) (map[string][]byte, archiveScope, error) {
+	names := make([]string, len(entries))
+	for i, e := range entries {
+		names[i] = strings.TrimPrefix(e.name, "./")
+	}
+	root := commonRoot(names)
+	cand := candidateRoot(names)
+	scope := archiveScope{entries: len(entries)}
+
+	files := make(map[string][]byte, len(entries))
+	// Disambiguate the selection's view before keying: when any entry
+	// matches the selection in stored form, the selection is written
+	// against the stored layout, and wrapper-form matches keep their
+	// stored keys — re-keying them wrapper-relative could land two
+	// entries on one map path, which the collision guard rejects as a
+	// hard error. The wrapper view (and wrapper-relative keys) applies
+	// only when nothing matches stored.
+	storedView := false
+	if subPath != "" {
+		for _, n := range names {
+			if strings.HasPrefix(n, subPath) {
+				storedView = true
+				break
+			}
+		}
+	}
+	for i, e := range entries {
+		path := strings.TrimPrefix(names[i], root)
+		if path == "" {
+			continue
+		}
+		if subPath != "" {
+			// The selection may be written against either layout: the
+			// stored path (what the entry is named in the archive) or the
+			// wrapper-relative candidate (what it would be called with the
+			// wrapper root stripped). Match both so a clean --path sub/
+			// selection still picks its entries when a stray vetoes
+			// stripping; with no stored-form match anywhere, a wrapper-form
+			// match is indexed under its wrapper-relative key, so
+			// path-anchored consumers see the view the selection was
+			// written against. Under the stored view, wrapper-form matches
+			// keep their stored keys: re-keying them wrapper-relative could
+			// land two entries on one map path, which the collision guard
+			// rejects as a hard error.
+			stored := names[i]
+			stripped := strings.TrimPrefix(stored, cand)
+			if !strings.HasPrefix(stored, subPath) && !strings.HasPrefix(stripped, subPath) {
+				continue
+			}
+			if !storedView && strings.HasPrefix(stripped, subPath) {
+				path = stripped
+			}
+		}
+		// The selection covers this entry even when its content is binary;
+		// binary assets are legitimately out of scan scope and must not be
+		// mistaken for an empty selection.
+		scope.selected++
 		if isBinaryExtension(path) {
 			continue
 		}
-		if subPath != "" && !strings.HasPrefix(path, subPath) {
-			continue
+		if containsNullByte(e.content[:min(512, len(e.content))]) {
+			continue // binary content is out of scan scope
 		}
-
-		rc, err := f.Open()
-		if err != nil {
-			continue
+		if existing, ok := files[path]; ok {
+			if !bytes.Equal(existing, e.content) {
+				return nil, archiveScope{}, fmt.Errorf("archive path collision: %q is claimed by multiple entries with different content; only one could be scanned", path)
+			}
+			continue // identical duplicate: skipping it loses nothing
 		}
-		content, err := io.ReadAll(rc)
-		rc.Close()
-		if err != nil {
-			continue
-		}
-		if !containsNullByte(content[:min(512, len(content))]) {
-			files[path] = content
-		}
+		files[path] = e.content
 	}
-	return nil
+	return files, scope, nil
+}
+
+// pathWithinRoot reports whether target resolves to a location inside
+// root. Both arguments must be fully resolved (absolute) paths.
+func pathWithinRoot(root, target string) bool {
+	rel, err := filepath.Rel(root, target)
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 // containsNullByte checks if a byte slice contains a null byte (binary indicator).

@@ -15,7 +15,12 @@
     honeybadger scan github.com/someone/some-skill --format text
 
 ### Verify an update hasn't changed
-    honeybadger scan github.com/someone/some-skill --installed-sha abc123...
+    honeybadger scan github.com/someone/some-skill --installed-sha abc123... --db ./audit.jsonl
+
+A matching digest only reuses a prior PASS when the audit DB already holds a
+complete PASS record for the same source content under the same policy;
+otherwise the full scan runs. Each reuse appends an `"audit_reused": true`
+receipt record.
 
 ### Detect MCP tool definition changes (rug-pull detection)
     honeybadger scan github.com/someone/some-mcp --installed-tool-hash def456...

@@ -191,27 +191,28 @@ func TestCLI_ForceFlagRunsAnalysis(t *testing.T) {
 	}
 }
 
-// Regression companion: --force must also bypass the --installed-sha audit
-// cache so it truly "forces a scan even if already audited". This test proves
-// the cache is real (matching SHA without --force short-circuits to PASS) and
-// that --force defeats it (scan runs against a repo with a secret => FAIL).
+// Regression (finding #1): a caller-supplied --installed-sha digest alone
+// must never authorize PASS. Without a trusted complete PASS record in the
+// audit DB for the same source content and policy, the scan runs for real
+// (this repo contains a secret => non-PASS). --force likewise defeats any
+// reuse and forces the scan to run.
 func TestCLI_ForceFlagBYPASSSSHACache(t *testing.T) {
 	dir := testfixture.WriteToDir(t, testfixture.SecretsRepo())
 	installedSHA := engine.ComputeRepoHash(testfixture.SecretsRepo())
 
-	// Without --force, a matching installed SHA short-circuits to PASS (audit
-	// cache is real and performs hash-comparison work).
+	// Without --force and without an audit DB there is nothing to trust:
+	// the scan must run for real and must not report PASS.
 	cmd := exec.Command(testBinary, "scan", dir,
 		"--installed-sha", installedSHA,
 		"--paranoia", "family", "--format", "ndjson", "--offline")
 	out, _ := cmd.CombinedOutput()
 	result := findResultEvent(t, out)
-	if verdict, _ := result["verdict"].(string); verdict != "PASS" {
-		t.Errorf("matching --installed-sha without --force verdict = %q, want PASS "+
-			"(proves the audit cache hash matches)\n%s", verdict, out)
+	if verdict, _ := result["verdict"].(string); verdict == "PASS" {
+		t.Errorf("matching --installed-sha without a trusted audit record reported PASS; "+
+			"a caller-supplied digest alone must not authorize PASS\n%s", out)
 	}
 
-	// With --force the cache is bypassed: the scan must run and FAIL.
+	// With --force the scan runs even against an existing audit record.
 	cmdForced := exec.Command(testBinary, "scan", dir,
 		"--force", "--installed-sha", installedSHA,
 		"--paranoia", "family", "--format", "ndjson", "--offline")
@@ -219,8 +220,548 @@ func TestCLI_ForceFlagBYPASSSSHACache(t *testing.T) {
 	resultF := findResultEvent(t, outF)
 	if verdict, _ := resultF["verdict"].(string); verdict == "PASS" {
 		t.Errorf("--force with matching --installed-sha reported PASS; "+
-			"the audit cache should have been bypassed\n%s", outF)
+			"the audit reuse should have been bypassed\n%s", outF)
 	}
+}
+
+// Regression (finding #1): the --installed-sha shortcut fires only when the
+// audit DB holds a complete PASS record for the same source content under the
+// same policy. The first scan records that PASS; the second run (matching
+// digest, same policy) short-circuits via the record and leaves an
+// audit_reused receipt. Changing the policy (paranoia) invalidates the trust
+// and forces a full scan.
+func TestCLI_InstalledSHARequiresTrustedRecord(t *testing.T) {
+	dir := testfixture.WriteToDir(t, testfixture.CleanRepo())
+	dbPath := filepath.Join(t.TempDir(), "audit.jsonl")
+	installedSHA := engine.ComputeRepoHash(testfixture.CleanRepo())
+
+	// First scan: full scan of the clean repo records a trusted PASS.
+	cmd1 := exec.Command(testBinary, "scan", dir,
+		"--db", dbPath,
+		"--paranoia", "family", "--format", "ndjson", "--offline")
+	out1, _ := cmd1.CombinedOutput()
+	if verdict, _ := findResultEvent(t, out1)["verdict"].(string); verdict != "PASS" {
+		t.Fatalf("first scan verdict = %q, want PASS\n%s", verdict, out1)
+	}
+
+	// Second run: matching digest + same policy => trusted reuse, and the
+	// receipt is durably recorded.
+	cmd2 := exec.Command(testBinary, "scan", dir,
+		"--db", dbPath,
+		"--installed-sha", installedSHA,
+		"--paranoia", "family", "--format", "ndjson", "--offline")
+	out2, _ := cmd2.CombinedOutput()
+	result2 := findResultEvent(t, out2)
+	if verdict, _ := result2["verdict"].(string); verdict != "PASS" {
+		t.Fatalf("trusted-reuse verdict = %q, want PASS\n%s", verdict, out2)
+	}
+	if exit := cmd2.ProcessState.ExitCode(); exit != 0 {
+		t.Errorf("trusted-reuse exit = %d, want 0\n%s", exit, out2)
+	}
+	if reasoning, _ := result2["reasoning"].(string); !strings.Contains(reasoning, "trusted prior PASS record") {
+		t.Errorf("reuse reasoning does not cite the trusted record: %q\n%s", reasoning, out2)
+	}
+	receipt := readLastAuditRecord(t, dbPath)
+	if reused, _ := receipt["audit_reused"].(bool); !reused {
+		t.Errorf("audit DB has no audit_reused receipt after trusted reuse:\n%s", string(mustReadFile(t, dbPath)))
+	}
+
+	// Third run: policy change (strict) invalidates the recorded trust, so
+	// the shortcut must not fire and the scan runs for real.
+	cmd3 := exec.Command(testBinary, "scan", dir,
+		"--db", dbPath,
+		"--installed-sha", installedSHA,
+		"--paranoia", "strict", "--format", "ndjson", "--offline")
+	out3, _ := cmd3.CombinedOutput()
+	result3 := findResultEvent(t, out3)
+	if reasoning, _ := result3["reasoning"].(string); strings.Contains(reasoning, "trusted prior PASS record") {
+		t.Errorf("policy change reused a PASS recorded under a different policy: %q\n%s", reasoning, out3)
+	}
+}
+
+// Regression (finding #15): a requested audit write that fails must fail the
+// gate — a passing scan that cannot leave a durable receipt must not exit 0.
+// Regression (review of 42b9f82): the durable receipt write must also precede
+// the result event, so a consumer gating on result events never sees an
+// unqualified PASS for a scan that left no record.
+func TestCLI_AuditWriteFailureFailsGate(t *testing.T) {
+	dir := testfixture.WriteToDir(t, testfixture.CleanRepo())
+	blocker := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(blocker, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(blocker, "audit.jsonl")
+
+	cmd := exec.Command(testBinary, "scan", dir,
+		"--db", dbPath,
+		"--paranoia", "family", "--format", "ndjson", "--offline")
+	out, _ := cmd.CombinedOutput()
+	// No result event may be emitted when the durable audit write failed:
+	// an unqualified PASS on the stream would outrank the non-zero exit for
+	// consumers that gate on parsed result events.
+	for _, line := range bytes.Split(out, []byte("\n")) {
+		if len(bytes.TrimSpace(line)) == 0 {
+			continue
+		}
+		var event map[string]any
+		if json.Unmarshal(line, &event) == nil && event["type"] == "result" {
+			t.Errorf("result event emitted despite audit write failure: %v\n%s", event, out)
+		}
+	}
+	if exit := cmd.ProcessState.ExitCode(); exit == 0 {
+		t.Errorf("audit write failure exited 0; expected non-zero\n%s", out)
+	}
+	if !strings.Contains(string(out), "audit write failed") {
+		t.Errorf("missing audit-write warning on stderr\n%s", out)
+	}
+}
+
+// Regression: a reused PASS must leave its durable receipt BEFORE the PASS
+// result event is emitted. If the receipt write fails (read-only audit DB),
+// the invocation fails without emitting an unqualified PASS — a consumer
+// gating on result events must never see a PASS for an invocation that
+// could not leave a record.
+func TestCLI_ReuseReceiptPrecedesPassEvent(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("running as root: read-only file simulation is ineffective")
+	}
+	dir := testfixture.WriteToDir(t, testfixture.CleanRepo())
+	dbPath := filepath.Join(t.TempDir(), "audit.jsonl")
+	installedSHA := engine.ComputeRepoHash(testfixture.CleanRepo())
+
+	// First scan records the trusted PASS.
+	cmd1 := exec.Command(testBinary, "scan", dir,
+		"--db", dbPath,
+		"--paranoia", "family", "--format", "ndjson", "--offline")
+	out1, _ := cmd1.CombinedOutput()
+	if verdict, _ := findResultEvent(t, out1)["verdict"].(string); verdict != "PASS" {
+		t.Fatalf("first scan verdict = %q, want PASS\n%s", verdict, out1)
+	}
+
+	// Make the audit DB read-only: the reuse receipt write must fail.
+	if err := os.Chmod(dbPath, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(dbPath, 0o644)
+
+	cmd2 := exec.Command(testBinary, "scan", dir,
+		"--db", dbPath,
+		"--installed-sha", installedSHA,
+		"--paranoia", "family", "--format", "ndjson", "--offline")
+	out2, _ := cmd2.CombinedOutput()
+	if exit := cmd2.ProcessState.ExitCode(); exit == 0 {
+		t.Errorf("receipt write failure exited 0; expected non-zero\n%s", out2)
+	}
+	if !strings.Contains(string(out2), "audit write failed") {
+		t.Errorf("missing audit-write warning on stderr\n%s", out2)
+	}
+	// No result event may be emitted when the durable receipt failed.
+	for _, line := range bytes.Split(out2, []byte("\n")) {
+		if len(bytes.TrimSpace(line)) == 0 {
+			continue
+		}
+		var event map[string]any
+		if json.Unmarshal(line, &event) == nil && event["type"] == "result" {
+			t.Errorf("result event emitted despite receipt write failure: %v\n%s", event, out2)
+		}
+	}
+}
+
+// Regression: the current fetch's coverage state is part of the trust
+// decision. Coverage warnings do not change repo.Files, so the source
+// digest alone cannot see them: a PASS recorded by an earlier clean scan
+// must not authorize a later invocation whose fetch is
+// coverage-incomplete. Reuse must be refused and the full scan must run,
+// degrading the verdict.
+func TestCLI_ReuseRefusedOnCoverageWarnings(t *testing.T) {
+	dir := testfixture.WriteToDir(t, testfixture.CleanRepo())
+	dbPath := filepath.Join(t.TempDir(), "audit.jsonl")
+	installedSHA := engine.ComputeRepoHash(testfixture.CleanRepo())
+
+	// First scan records the trusted PASS from a clean fetch.
+	cmd1 := exec.Command(testBinary, "scan", dir,
+		"--db", dbPath,
+		"--paranoia", "family", "--format", "ndjson", "--offline")
+	out1, _ := cmd1.CombinedOutput()
+	if verdict, _ := findResultEvent(t, out1)["verdict"].(string); verdict != "PASS" {
+		t.Fatalf("first scan verdict = %q, want PASS\n%s", verdict, out1)
+	}
+
+	// Add an out-of-tree symlink: the linked content lives outside the
+	// scanned tree, so the fetch is coverage-incomplete even though
+	// repo.Files (and therefore the source digest) is unchanged.
+	outside := filepath.Join(filepath.Dir(dir), "outside.txt")
+	if err := os.WriteFile(outside, []byte("outside: true"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(dir, "link.txt")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+
+	cmd2 := exec.Command(testBinary, "scan", dir,
+		"--db", dbPath,
+		"--installed-sha", installedSHA,
+		"--paranoia", "family", "--format", "ndjson", "--offline")
+	out2, _ := cmd2.CombinedOutput()
+	if verdict, _ := findResultEvent(t, out2)["verdict"].(string); verdict == "PASS" {
+		t.Errorf("stale clean-scan PASS authorized a coverage-incomplete fetch\n%s", out2)
+	}
+	if !strings.Contains(string(out2), "coverage-incomplete") {
+		t.Errorf("missing coverage-incomplete warning in output\n%s", out2)
+	}
+}
+
+// Regression: the operator --ignore-file is part of the audit trust
+// fingerprint. A PASS recorded under an operator suppression policy must
+// not authorize an invocation without it (or under a different policy),
+// and the same policy must still anchor reuse.
+func TestCLI_OperatorIgnoreFilePinsTrust(t *testing.T) {
+	dir := testfixture.WriteToDir(t, testfixture.CleanRepo())
+	dbPath := filepath.Join(t.TempDir(), "audit.jsonl")
+	installedSHA := engine.ComputeRepoHash(testfixture.CleanRepo())
+	ignorePath := filepath.Join(t.TempDir(), "operator.honeybadgerignore")
+	ignoreContent := "# operator policy\nSECRET_IN_CODE\n"
+	if err := os.WriteFile(ignorePath, []byte(ignoreContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Run 1: full scan under the operator policy records a pinned PASS.
+	cmd1 := exec.Command(testBinary, "scan", dir,
+		"--db", dbPath,
+		"--ignore-file", ignorePath,
+		"--paranoia", "family", "--format", "ndjson", "--offline")
+	out1, _ := cmd1.CombinedOutput()
+	if verdict, _ := findResultEvent(t, out1)["verdict"].(string); verdict != "PASS" {
+		t.Fatalf("run1 verdict = %q, want PASS\n%s", verdict, out1)
+	}
+
+	// Run 2: same digest but no operator ignore file => trust must not
+	// fire; the full scan runs (clean repo still PASSes, without reuse).
+	cmd2 := exec.Command(testBinary, "scan", dir,
+		"--db", dbPath,
+		"--installed-sha", installedSHA,
+		"--paranoia", "family", "--format", "ndjson", "--offline")
+	out2, _ := cmd2.CombinedOutput()
+	result2 := findResultEvent(t, out2)
+	if reasoning, _ := result2["reasoning"].(string); strings.Contains(reasoning, "trusted prior PASS record") {
+		t.Errorf("PASS reused across a missing operator ignore file: %q\n%s", reasoning, out2)
+	}
+
+	// Run 3: same operator ignore file => trust fires and reuse is cited.
+	cmd3 := exec.Command(testBinary, "scan", dir,
+		"--db", dbPath,
+		"--ignore-file", ignorePath,
+		"--installed-sha", installedSHA,
+		"--paranoia", "family", "--format", "ndjson", "--offline")
+	out3, _ := cmd3.CombinedOutput()
+	result3 := findResultEvent(t, out3)
+	if reasoning, _ := result3["reasoning"].(string); !strings.Contains(reasoning, "trusted prior PASS record") {
+		t.Errorf("same operator policy did not anchor reuse: %q\n%s", reasoning, out3)
+	}
+	if exit := cmd3.ProcessState.ExitCode(); exit != 0 {
+		t.Errorf("reuse exit = %d, want 0\n%s", exit, out3)
+	}
+}
+
+// Regression: a trusted target-authored .honeybadgerignore is part of the
+// audit trust fingerprint. A local --path scan walks only the subtree, so
+// the repo-root ignore file is applied from disk but is invisible to the
+// source digest: without pinning, editing it between runs would let a stale
+// PASS authorize an invocation under a different target suppression policy.
+func TestCLI_TargetIgnoreFilePinsTrust(t *testing.T) {
+	dir := t.TempDir()
+	sub := filepath.Join(dir, "sub")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sub, "note.txt"), []byte("nothing to see here\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ignorePath := filepath.Join(dir, ".honeybadgerignore")
+	ignoreContent := "SECRET_IN_CODE\n"
+	if err := os.WriteFile(ignorePath, []byte(ignoreContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(t.TempDir(), "audit.jsonl")
+
+	// Run 1: full scan of the subtree under the trusted target policy
+	// records a pinned PASS. The source digest covers only the walked
+	// subtree (files keyed sub/...), so the value --installed-sha compares
+	// against is read back from the record instead of precomputed.
+	cmd1 := exec.Command(testBinary, "scan", dir,
+		"--path", "sub",
+		"--trust-target-ignore",
+		"--db", dbPath,
+		"--paranoia", "family", "--format", "ndjson", "--offline")
+	out1, _ := cmd1.CombinedOutput()
+	if verdict, _ := findResultEvent(t, out1)["verdict"].(string); verdict != "PASS" {
+		t.Fatalf("run1 verdict = %q, want PASS\n%s", verdict, out1)
+	}
+	prov, _ := readLastAuditRecord(t, dbPath)["provenance"].(map[string]any)
+	installedSHA, _ := prov["source_digest"].(string)
+	if installedSHA == "" {
+		t.Fatalf("run1 record carries no source digest\n%s", out1)
+	}
+
+	// Run 2: same source digest but the repo-root ignore file was edited
+	// => trust must not fire; the full scan runs (clean subtree still
+	// PASSes, without reuse).
+	edited := "SECRET_IN_CODE\nEXFIL_IN_PROMPT\n"
+	if err := os.WriteFile(ignorePath, []byte(edited), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cmd2 := exec.Command(testBinary, "scan", dir,
+		"--path", "sub",
+		"--trust-target-ignore",
+		"--db", dbPath,
+		"--installed-sha", installedSHA,
+		"--paranoia", "family", "--format", "ndjson", "--offline")
+	out2, _ := cmd2.CombinedOutput()
+	result2 := findResultEvent(t, out2)
+	if reasoning, _ := result2["reasoning"].(string); strings.Contains(reasoning, "trusted prior PASS record") {
+		t.Errorf("PASS reused across an edited target ignore file: %q\n%s", reasoning, out2)
+	}
+
+	// Run 3: original ignore file content restored => trust fires and
+	// reuse is cited.
+	if err := os.WriteFile(ignorePath, []byte(ignoreContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cmd3 := exec.Command(testBinary, "scan", dir,
+		"--path", "sub",
+		"--trust-target-ignore",
+		"--db", dbPath,
+		"--installed-sha", installedSHA,
+		"--paranoia", "family", "--format", "ndjson", "--offline")
+	out3, _ := cmd3.CombinedOutput()
+	result3 := findResultEvent(t, out3)
+	if reasoning, _ := result3["reasoning"].(string); !strings.Contains(reasoning, "trusted prior PASS record") {
+		t.Errorf("same target policy did not anchor reuse: %q\n%s", reasoning, out3)
+	}
+	if exit := cmd3.ProcessState.ExitCode(); exit != 0 {
+		t.Errorf("reuse exit = %d, want 0\n%s", exit, out3)
+	}
+}
+
+// Regression: the operator --tool-manifest and --tool-baseline are part of
+// the audit trust fingerprint. They change what the mcptool scanner
+// analyzes (which tool definitions are checked, which removed tools count
+// as rug-pull) without changing the scanner list, so a PASS recorded under
+// one tool input must not authorize an invocation under a different one
+// (or under none).
+func TestCLI_ToolInputsPinTrust(t *testing.T) {
+	dir := testfixture.WriteToDir(t, testfixture.CleanRepo())
+	dbPath := filepath.Join(t.TempDir(), "audit.jsonl")
+	installedSHA := engine.ComputeRepoHash(testfixture.CleanRepo())
+	manifestPath := filepath.Join(t.TempDir(), "manifest.json")
+	if err := os.WriteFile(manifestPath, []byte(`{"tools":[]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	baselinePath := filepath.Join(t.TempDir(), "baseline.json")
+	if err := os.WriteFile(baselinePath, []byte(`{"tools":[]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Run 1: full scan under the tool baseline records a pinned PASS.
+	cmd1 := exec.Command(testBinary, "scan", dir,
+		"--db", dbPath,
+		"--tool-baseline", baselinePath,
+		"--paranoia", "family", "--format", "ndjson", "--offline")
+	out1, _ := cmd1.CombinedOutput()
+	if verdict, _ := findResultEvent(t, out1)["verdict"].(string); verdict != "PASS" {
+		t.Fatalf("run1 verdict = %q, want PASS\n%s", verdict, out1)
+	}
+
+	// Run 2: same digest but no baseline => trust must not fire; the full
+	// scan runs (clean repo still PASSes, without reuse).
+	cmd2 := exec.Command(testBinary, "scan", dir,
+		"--db", dbPath,
+		"--installed-sha", installedSHA,
+		"--paranoia", "family", "--format", "ndjson", "--offline")
+	out2, _ := cmd2.CombinedOutput()
+	result2 := findResultEvent(t, out2)
+	if reasoning, _ := result2["reasoning"].(string); strings.Contains(reasoning, "trusted prior PASS record") {
+		t.Errorf("PASS reused across a missing tool baseline: %q\n%s", reasoning, out2)
+	}
+
+	// Run 3: same baseline => trust fires and reuse is cited.
+	cmd3 := exec.Command(testBinary, "scan", dir,
+		"--db", dbPath,
+		"--tool-baseline", baselinePath,
+		"--installed-sha", installedSHA,
+		"--paranoia", "family", "--format", "ndjson", "--offline")
+	out3, _ := cmd3.CombinedOutput()
+	result3 := findResultEvent(t, out3)
+	if reasoning, _ := result3["reasoning"].(string); !strings.Contains(reasoning, "trusted prior PASS record") {
+		t.Errorf("same tool baseline did not anchor reuse: %q\n%s", reasoning, out3)
+	}
+	if exit := cmd3.ProcessState.ExitCode(); exit != 0 {
+		t.Errorf("reuse exit = %d, want 0\n%s", exit, out3)
+	}
+
+	// Run 4: the recorded PASS was written under a baseline, so an
+	// invocation supplying a tool manifest instead (a different digest
+	// pin) must not reuse it either.
+	cmd4 := exec.Command(testBinary, "scan", dir,
+		"--db", dbPath,
+		"--tool-manifest", manifestPath,
+		"--installed-sha", installedSHA,
+		"--paranoia", "family", "--format", "ndjson", "--offline")
+	out4, _ := cmd4.CombinedOutput()
+	result4 := findResultEvent(t, out4)
+	if reasoning, _ := result4["reasoning"].(string); strings.Contains(reasoning, "trusted prior PASS record") {
+		t.Errorf("PASS recorded under a tool baseline anchored a manifest invocation: %q\n%s", reasoning, out4)
+	}
+
+	// Run 5: the recorded PASS carries no --installed-tool-hash pin, so an
+	// invocation supplying one must not reuse it — the shortcut would emit
+	// PASS without running the rug-pull comparison this invocation expects.
+	cmd5 := exec.Command(testBinary, "scan", dir,
+		"--db", dbPath,
+		"--tool-baseline", baselinePath,
+		"--installed-tool-hash", "installed-tool-hash-value",
+		"--installed-sha", installedSHA,
+		"--paranoia", "family", "--format", "ndjson", "--offline")
+	out5, _ := cmd5.CombinedOutput()
+	result5 := findResultEvent(t, out5)
+	if reasoning, _ := result5["reasoning"].(string); strings.Contains(reasoning, "trusted prior PASS record") {
+		t.Errorf("PASS recorded without a tool hash anchored a tool-hash invocation: %q\n%s", reasoning, out5)
+	}
+
+	// Run 6: the recorded PASS carries no LLM identity pin, so an
+	// invocation supplying an LLM endpoint must not reuse it — the LLM
+	// verdict can escalate the result. (--offline keeps the endpoint from
+	// being contacted; only the identity digest is pinned.)
+	cmd6 := exec.Command(testBinary, "scan", dir,
+		"--db", dbPath,
+		"--tool-baseline", baselinePath,
+		"--llm", "http://127.0.0.1:1/v1/chat/completions",
+		"--installed-sha", installedSHA,
+		"--paranoia", "family", "--format", "ndjson", "--offline")
+	out6, _ := cmd6.CombinedOutput()
+	result6 := findResultEvent(t, out6)
+	if reasoning, _ := result6["reasoning"].(string); strings.Contains(reasoning, "trusted prior PASS record") {
+		t.Errorf("PASS recorded without an LLM identity anchored an LLM invocation: %q\n%s", reasoning, out6)
+	}
+}
+
+// Regression: the trust query's expected-check set must be derived from the
+// same options object the real scan runs with, and a recorded PASS that is
+// missing any expected check must not anchor reuse.
+func TestCLI_RecordMissingExpectedCheckNotTrusted(t *testing.T) {
+	dir := testfixture.WriteToDir(t, testfixture.CleanRepo())
+	dbPath := filepath.Join(t.TempDir(), "audit.jsonl")
+	installedSHA := engine.ComputeRepoHash(testfixture.CleanRepo())
+
+	// Run 1: full scan records a trusted PASS with every expected check.
+	cmd1 := exec.Command(testBinary, "scan", dir,
+		"--db", dbPath,
+		"--paranoia", "family", "--format", "ndjson", "--offline")
+	out1, _ := cmd1.CombinedOutput()
+	if verdict, _ := findResultEvent(t, out1)["verdict"].(string); verdict != "PASS" {
+		t.Fatalf("run1 verdict = %q, want PASS\n%s", verdict, out1)
+	}
+
+	// Strip one expected check from the recorded provenance: the record is
+	// no longer complete for a family-paranoia invocation.
+	data := mustReadFile(t, dbPath)
+	var rec map[string]any
+	if err := json.Unmarshal(data, &rec); err != nil {
+		t.Fatalf("audit record is not JSON: %v\n%s", err, data)
+	}
+	prov, _ := rec["provenance"].(map[string]any)
+	checks, _ := prov["checks"].(map[string]any)
+	if len(checks) == 0 {
+		t.Fatalf("record has no provenance checks: %s", data)
+	}
+	for k := range checks {
+		delete(checks, k)
+		break
+	}
+	edited, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dbPath, append(edited, '\n'), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Run 2: matching digest but the record is missing an expected check,
+	// so trust must not fire and the scan must run for real.
+	cmd2 := exec.Command(testBinary, "scan", dir,
+		"--db", dbPath,
+		"--installed-sha", installedSHA,
+		"--paranoia", "family", "--format", "ndjson", "--offline")
+	out2, _ := cmd2.CombinedOutput()
+	result2 := findResultEvent(t, out2)
+	if reasoning, _ := result2["reasoning"].(string); strings.Contains(reasoning, "trusted prior PASS record") {
+		t.Errorf("record missing an expected check anchored reuse: %q\n%s", reasoning, out2)
+	}
+}
+
+// Regression (finding #13): a requested LLM analysis that fails must be
+// tracked as a failed check, downgrading the verdict to INCOMPLETE (exit 4)
+// instead of letting static findings earn an unqualified PASS.
+func TestCLI_LLMFailureDowngradesVerdict(t *testing.T) {
+	dir := testfixture.WriteToDir(t, testfixture.CleanRepo())
+
+	// Port 1 refuses connections immediately, so the LLM call fails fast.
+	cmd := exec.Command(testBinary, "scan", dir,
+		"--paranoia", "family", "--format", "ndjson",
+		"--llm", "http://127.0.0.1:1", "--llm-timeout", "5s")
+	out, _ := cmd.CombinedOutput()
+
+	var llmProgress string
+	for _, line := range bytes.Split(out, []byte("\n")) {
+		var event map[string]any
+		if json.Unmarshal(line, &event) != nil {
+			continue
+		}
+		if event["type"] == "progress" && event["phase"] == "llm" {
+			llmProgress, _ = event["message"].(string)
+		}
+	}
+	if !strings.Contains(llmProgress, "LLM") {
+		t.Fatalf("no LLM failure progress event emitted\n%s", out)
+	}
+	result := findResultEvent(t, out)
+	if verdict, _ := result["verdict"].(string); verdict != "INCOMPLETE" {
+		t.Errorf("verdict = %q, want INCOMPLETE after LLM failure\n%s", verdict, out)
+	}
+	if exit := cmd.ProcessState.ExitCode(); exit != 4 {
+		t.Errorf("exit = %d, want 4 (INCOMPLETE)\n%s", exit, out)
+	}
+}
+
+func readLastAuditRecord(t *testing.T, path string) map[string]any {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("reading audit DB: %v", err)
+	}
+	var last map[string]any
+	for _, line := range bytes.Split(data, []byte("\n")) {
+		if len(bytes.TrimSpace(line)) == 0 {
+			continue
+		}
+		var rec map[string]any
+		if json.Unmarshal(line, &rec) == nil {
+			last = rec
+		}
+	}
+	if last == nil {
+		t.Fatalf("audit DB %s holds no decodable record", path)
+	}
+	return last
+}
+
+func mustReadFile(t *testing.T, path string) []byte {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return []byte(fmt.Sprintf("<unreadable: %v>", err))
+	}
+	return data
 }
 
 // HB-05: "attested" must be self-describing. A source scan cannot verify

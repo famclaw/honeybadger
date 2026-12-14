@@ -261,3 +261,43 @@ func TestBuildScannerNamesMatchesList(t *testing.T) {
 		}
 	}
 }
+
+// TestRecordCheck pins the non-scanner check accounting used by the CLI LLM
+// path: a requested LLM analysis must appear in the check status. A completed
+// check records PASS (no downgrade); a failed one records FAIL and degrades
+// an otherwise clean PASS to INCOMPLETE (exit 4).
+func TestRecordCheck(t *testing.T) {
+	clean := []scan.Finding{}
+
+	t.Run("failed check downgrades clean PASS to INCOMPLETE", func(t *testing.T) {
+		cr := NewCheckResultsFromErrors([]string{"secrets"}, nil)
+		cr.RecordCheck("llm", "FAIL", "LLM call failed: connection refused")
+		verdict, reasoning, _ := ComputeVerdictWithCheckStatus(clean, scan.ParanoiaFamily, nil, cr)
+		if verdict != "INCOMPLETE" {
+			t.Fatalf("verdict = %q, want INCOMPLETE (reasoning: %s)", verdict, reasoning)
+		}
+		if !strings.Contains(reasoning, "failed required check") {
+			t.Errorf("reasoning does not mention the failed check: %q", reasoning)
+		}
+	})
+
+	t.Run("completed check keeps clean PASS", func(t *testing.T) {
+		cr := NewCheckResultsFromErrors([]string{"secrets"}, nil)
+		cr.RecordCheck("llm", "PASS", "")
+		verdict, _, _ := ComputeVerdictWithCheckStatus(clean, scan.ParanoiaFamily, nil, cr)
+		if verdict != "PASS" {
+			t.Fatalf("verdict = %q, want PASS", verdict)
+		}
+	})
+
+	t.Run("RecordCheck replaces an existing entry of the same name", func(t *testing.T) {
+		cr := NewCheckResultsFromErrors([]string{"llm"}, nil)
+		cr.RecordCheck("llm", "FAIL", "boom")
+		if len(cr.Results) != 1 {
+			t.Fatalf("expected 1 result, got %d", len(cr.Results))
+		}
+		if cr.Results[0].Verdict != "FAIL" || cr.Results[0].Error != "boom" {
+			t.Fatalf("recorded %+v, want FAIL/boom", cr.Results[0])
+		}
+	})
+}
