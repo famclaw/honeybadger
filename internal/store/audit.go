@@ -62,6 +62,20 @@ type Provenance struct {
 	// baseline from authorizing an invocation under a different one (or
 	// under none).
 	ToolBaselineDigest string `json:"tool_baseline_digest,omitempty"`
+	// ToolHashDigest is the SHA256 of the operator-supplied
+	// --installed-tool-hash value in effect when this record was written
+	// (empty when none was supplied). The tool hash feeds rug-pull
+	// detection: a PASS recorded under one tool hash (or under none) must
+	// not authorize an invocation under a different one, or the shortcut
+	// would emit PASS without running the rug-pull comparison the caller
+	// expects.
+	ToolHashDigest string `json:"tool_hash_digest,omitempty"`
+	// LLMIdentityDigest is the SHA256 of the LLM endpoint and model in
+	// effect when this record was written (empty when no endpoint was
+	// supplied). The LLM verdict can escalate the result, so a PASS
+	// produced under one endpoint/model must not authorize an invocation
+	// under a different one. The API key is never recorded or digested.
+	LLMIdentityDigest string `json:"llm_identity_digest,omitempty"`
 	// Suppress captures the suppression decisions applied to findings.
 	Suppress SuppressDecision `json:"suppress"`
 	// Checks maps scanner name to "ok" or "error: <message>". Every
@@ -129,7 +143,7 @@ func NewAuditRecord(
 	paranoia, effectiveParanoia, tier, sandbox string,
 	scannedAt string, durationMS int64,
 	sourceDigest, rulesDigest, rulesDir, operatorIgnoreDigest string,
-	toolManifestDigest, toolBaselineDigest string,
+	toolManifestDigest, toolBaselineDigest, toolHashDigest, llmIdentityDigest string,
 	policyTrusted bool,
 	suppressedCount int,
 	applied, ignored []string,
@@ -167,6 +181,8 @@ func NewAuditRecord(
 			OperatorIgnoreDigest: operatorIgnoreDigest,
 			ToolManifestDigest:   toolManifestDigest,
 			ToolBaselineDigest:   toolBaselineDigest,
+			ToolHashDigest:       toolHashDigest,
+			LLMIdentityDigest:    llmIdentityDigest,
 			Suppress: SuppressDecision{
 				SuppressedCount: suppressedCount,
 				Applied:         applied,
@@ -236,6 +252,16 @@ type TrustQuery struct {
 	// supplied). The baseline feeds rug-pull detection, so only a record
 	// written under the same baseline can anchor trust.
 	ToolBaselineDigest string
+	// ToolHashDigest is the SHA256 of the operator --installed-tool-hash
+	// value in effect for this invocation (empty when none was supplied).
+	// The tool hash feeds rug-pull detection, so only a record written
+	// under the same tool hash can anchor trust.
+	ToolHashDigest string
+	// LLMIdentityDigest is the SHA256 of the LLM endpoint and model in
+	// effect for this invocation (empty when no endpoint was supplied).
+	// The LLM verdict can escalate the result, so only a record produced
+	// under the same endpoint/model can anchor trust.
+	LLMIdentityDigest string
 	// ExpectedChecks lists the checks this invocation would run (every
 	// scanner for the effective paranoia, plus "llm" when LLM analysis
 	// was requested). A record anchors trust only when every expected
@@ -248,9 +274,9 @@ type TrustQuery struct {
 // PASS for sourceDigest under the queried policy, or nil when no such record
 // exists. A record anchors trust only when it is a complete PASS for the
 // exact same source content and policy: verdict PASS, matching provenance
-// digests and trust decision (including the operator ignore-file and tool
-// manifest/baseline digests), a tier that covers the checks this invocation
-// would run, no failed check,
+// digests and trust decision (including the operator ignore-file, tool
+// manifest/baseline, tool-hash and LLM identity digests), a tier that covers
+// the checks this invocation would run, no failed check,
 // and every expected check present and completed. A missing or
 // unreadable audit file yields (nil, nil)/(nil, err) — never trust — so the
 // caller falls through to a full scan. Malformed lines are skipped: they
@@ -287,6 +313,8 @@ func FindTrustedPass(path string, q TrustQuery) (*AuditRecord, error) {
 			rec.Provenance.OperatorIgnoreDigest != q.OperatorIgnoreDigest ||
 			rec.Provenance.ToolManifestDigest != q.ToolManifestDigest ||
 			rec.Provenance.ToolBaselineDigest != q.ToolBaselineDigest ||
+			rec.Provenance.ToolHashDigest != q.ToolHashDigest ||
+			rec.Provenance.LLMIdentityDigest != q.LLMIdentityDigest ||
 			rec.EffectiveParanoia != q.EffectiveParanoia {
 			continue
 		}
@@ -333,7 +361,7 @@ func FindTrustedPass(path string, q TrustQuery) (*AuditRecord, error) {
 // shortcut fires: a durable receipt proving this invocation was cleared by
 // a trusted prior PASS record for the same source and policy, instead of
 // leaving the requested audit file without a line for this run.
-func NewReuseReceipt(sourceDigest, rulesDigest, effectiveParanoia string, policyTrusted bool, tier, operatorIgnoreDigest, toolManifestDigest, toolBaselineDigest string, priorScannedAt string, scannedAt string) *AuditRecord {
+func NewReuseReceipt(sourceDigest, rulesDigest, effectiveParanoia string, policyTrusted bool, tier, operatorIgnoreDigest, toolManifestDigest, toolBaselineDigest, toolHashDigest, llmIdentityDigest string, priorScannedAt string, scannedAt string) *AuditRecord {
 	return &AuditRecord{
 		Type:              "result",
 		Verdict:           "PASS",
@@ -349,6 +377,8 @@ func NewReuseReceipt(sourceDigest, rulesDigest, effectiveParanoia string, policy
 			OperatorIgnoreDigest: operatorIgnoreDigest,
 			ToolManifestDigest:   toolManifestDigest,
 			ToolBaselineDigest:   toolBaselineDigest,
+			ToolHashDigest:       toolHashDigest,
+			LLMIdentityDigest:    llmIdentityDigest,
 			Checks:               map[string]string{"audit_reuse": "ok"},
 		},
 	}

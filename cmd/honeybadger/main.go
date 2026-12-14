@@ -356,6 +356,16 @@ func run(cfg runConfig) (int, error) {
 	if tbdErr != nil {
 		fmt.Fprintf(os.Stderr, "warning: cannot fingerprint tool baseline: %v; audit trust lookup skipped\n", tbdErr)
 	}
+	// The installed tool hash feeds rug-pull detection and the LLM
+	// endpoint/model can escalate the verdict, so both join the trust
+	// fingerprint: a PASS recorded under one tool hash or LLM identity
+	// must not authorize an invocation under a different one (or under
+	// none). The LLM API key is never digested or recorded.
+	toolHashDigest := valueDigest(cfg.InstalledToolHash)
+	llmIdentityDigest := ""
+	if cfg.LLMEndpoint != "" {
+		llmIdentityDigest = valueDigest(cfg.LLMEndpoint + "\x00" + cfg.LLMModel)
+	}
 	expectedChecks := engine.BuildScannerNames(scanOpts)
 	if llmRequested {
 		expectedChecks = append(expectedChecks, "llm")
@@ -368,7 +378,8 @@ func run(cfg runConfig) (int, error) {
 	// shortcut fires only when the audit DB holds a complete PASS record
 	// for this exact source content under the same policy (paranoia +
 	// rules digest + trust decision + network tier + operator ignore-file
-	// digest + tool manifest/baseline digests + expected check coverage).
+	// digest + tool manifest/baseline digests + tool hash digest + LLM
+	// identity digest + expected check coverage).
 	// Without a trusted record the full scan runs — fail-closed.
 	if cfg.InstalledSHA != "" && !cfg.Force && iodErr == nil && tmdErr == nil && tbdErr == nil {
 		archiveHash := engine.ComputeRepoHash(repo)
@@ -382,6 +393,8 @@ func run(cfg runConfig) (int, error) {
 				OperatorIgnoreDigest: operatorIgnoreDigest,
 				ToolManifestDigest:   toolManifestDigest,
 				ToolBaselineDigest:   toolBaselineDigest,
+				ToolHashDigest:       toolHashDigest,
+				LLMIdentityDigest:    llmIdentityDigest,
 				ExpectedChecks:       expectedChecks,
 			})
 			if terr != nil {
@@ -392,7 +405,7 @@ func run(cfg runConfig) (int, error) {
 				// event: a consumer gating on parsed result events must
 				// never see an unqualified PASS for an invocation that
 				// could not leave a receipt in the audit DB.
-				receipt := store.NewReuseReceipt(archiveHash, rulesDigest, effectiveParanoia, trustTargetIgnore, tier, operatorIgnoreDigest, toolManifestDigest, toolBaselineDigest, trusted.ScannedAt, time.Now().UTC().Format(time.RFC3339))
+				receipt := store.NewReuseReceipt(archiveHash, rulesDigest, effectiveParanoia, trustTargetIgnore, tier, operatorIgnoreDigest, toolManifestDigest, toolBaselineDigest, toolHashDigest, llmIdentityDigest, trusted.ScannedAt, time.Now().UTC().Format(time.RFC3339))
 				if err := store.WriteAudit(cfg.DBPath, receipt); err != nil {
 					fmt.Fprintf(os.Stderr, "warning: audit write failed: %v\n", err)
 					return 1, nil
@@ -667,6 +680,8 @@ func run(cfg runConfig) (int, error) {
 			operatorIgnoreDigest,
 			toolManifestDigest,
 			toolBaselineDigest,
+			toolHashDigest,
+			llmIdentityDigest,
 			trustTargetIgnore,
 			suppressedCount,
 			outcome.Applied, outcome.Ignored,
@@ -784,6 +799,18 @@ func operatorFileDigest(path string) (string, error) {
 	}
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:]), nil
+}
+
+// valueDigest pins a string-valued operator input (tool hash, LLM
+// endpoint+model identity) into the audit trust fingerprint: the SHA256 of
+// the value, or "" when no value was supplied. Never apply it to the LLM
+// API key — keys are credentials, not identity.
+func valueDigest(value string) string {
+	if value == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(value))
+	return hex.EncodeToString(sum[:])
 }
 
 func serveMCP(rulesDir string) error {

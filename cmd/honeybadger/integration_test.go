@@ -477,6 +477,37 @@ func TestCLI_ToolInputsPinTrust(t *testing.T) {
 	if reasoning, _ := result4["reasoning"].(string); strings.Contains(reasoning, "trusted prior PASS record") {
 		t.Errorf("PASS recorded under a tool baseline anchored a manifest invocation: %q\n%s", reasoning, out4)
 	}
+
+	// Run 5: the recorded PASS carries no --installed-tool-hash pin, so an
+	// invocation supplying one must not reuse it — the shortcut would emit
+	// PASS without running the rug-pull comparison this invocation expects.
+	cmd5 := exec.Command(testBinary, "scan", dir,
+		"--db", dbPath,
+		"--tool-baseline", baselinePath,
+		"--installed-tool-hash", "installed-tool-hash-value",
+		"--installed-sha", installedSHA,
+		"--paranoia", "family", "--format", "ndjson", "--offline")
+	out5, _ := cmd5.CombinedOutput()
+	result5 := findResultEvent(t, out5)
+	if reasoning, _ := result5["reasoning"].(string); strings.Contains(reasoning, "trusted prior PASS record") {
+		t.Errorf("PASS recorded without a tool hash anchored a tool-hash invocation: %q\n%s", reasoning, out5)
+	}
+
+	// Run 6: the recorded PASS carries no LLM identity pin, so an
+	// invocation supplying an LLM endpoint must not reuse it — the LLM
+	// verdict can escalate the result. (--offline keeps the endpoint from
+	// being contacted; only the identity digest is pinned.)
+	cmd6 := exec.Command(testBinary, "scan", dir,
+		"--db", dbPath,
+		"--tool-baseline", baselinePath,
+		"--llm", "http://127.0.0.1:1/v1/chat/completions",
+		"--installed-sha", installedSHA,
+		"--paranoia", "family", "--format", "ndjson", "--offline")
+	out6, _ := cmd6.CombinedOutput()
+	result6 := findResultEvent(t, out6)
+	if reasoning, _ := result6["reasoning"].(string); strings.Contains(reasoning, "trusted prior PASS record") {
+		t.Errorf("PASS recorded without an LLM identity anchored an LLM invocation: %q\n%s", reasoning, out6)
+	}
 }
 
 // Regression: the trust query's expected-check set must be derived from the
