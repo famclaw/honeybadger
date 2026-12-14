@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/famclaw/honeybadger/internal/rules"
@@ -72,5 +73,60 @@ func TestRulesDigest_CoversOtherRuleFields(t *testing.T) {
 	}
 	if baseDigest == store.RulesDigest(ruleIdentities(messageChanged)) {
 		t.Error("digest unchanged after message change")
+	}
+}
+
+// fullRuleYAMLBody is a valid pattern rule whose every YAML-settable field
+// carries a distinct sentinel value, so TestRulesDigest_CoversEveryRuleField
+// can mutate exactly one field at a time.
+const fullRuleYAMLBody = `id: sentinel-id
+kind: pattern
+scanner: secrets
+category: sentinel-category
+severity: HIGH
+signal: sentinel-signal
+message: sentinel message
+more_info_url: https://example.invalid/sentinel-info
+references:
+  - https://example.invalid/sentinel-ref
+packages:
+  - sentinel-package
+patterns:
+  - regex: 'sentinel-regex'
+    description: sentinel description
+`
+
+// TestRulesDigest_CoversEveryRuleField pins the requirement that rule
+// identity covers the full rule struct: mutating any single YAML-settable
+// field must change the digest. A future regression to a partial
+// allow-list projection (which could silently drop a newly added field)
+// fails here.
+func TestRulesDigest_CoversEveryRuleField(t *testing.T) {
+	base := loadRulesFromDir(t, fullRuleYAMLBody)
+	baseDigest := store.RulesDigest(ruleIdentities(base))
+
+	mutations := []struct{ from, to string }{
+		{"sentinel-id", "changed-id"},
+		{"kind: pattern", "kind: dictionary"},
+		{"scanner: secrets", "scanner: supplychain"},
+		{"sentinel-category", "changed-category"},
+		{"severity: HIGH", "severity: CRITICAL"},
+		{"sentinel-signal", "changed-signal"},
+		{"sentinel message", "changed message"},
+		{"sentinel-info", "changed-info"},
+		{"sentinel-ref", "changed-ref"},
+		{"sentinel-package", "changed-package"},
+		{"sentinel-regex", "changed-regex"},
+		{"sentinel description", "changed description"},
+	}
+	for _, m := range mutations {
+		body := strings.Replace(fullRuleYAMLBody, m.from, m.to, 1)
+		if body == fullRuleYAMLBody {
+			t.Fatalf("mutation %q -> %q did not apply to the rule body", m.from, m.to)
+		}
+		rs := loadRulesFromDir(t, body)
+		if d := store.RulesDigest(ruleIdentities(rs)); d == baseDigest {
+			t.Errorf("digest unchanged after changing %q to %q; identity does not cover this field", m.from, m.to)
+		}
 	}
 }

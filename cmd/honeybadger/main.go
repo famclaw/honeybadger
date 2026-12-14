@@ -657,56 +657,23 @@ func checksToRecord(checkResults engine.CheckResults) map[string]string {
 	return out
 }
 
-// patternIdentity is the detection-relevant projection of a rule pattern.
-type patternIdentity struct {
-	Regex       string `json:"regex"`
-	Description string `json:"description,omitempty"`
-}
-
-// ruleIdentity is the canonical, detection-relevant projection of a loaded
-// rule, encoded as compact JSON for the audit rules digest. Covering every
-// detection-affecting field (including the pattern regexes themselves) keeps
-// the digest honest: two rule sets that detect materially different content
-// cannot claim the same digest.
-type ruleIdentity struct {
-	ID          string            `json:"id"`
-	Kind        string            `json:"kind,omitempty"`
-	Scanner     string            `json:"scanner,omitempty"`
-	Category    string            `json:"category,omitempty"`
-	Severity    string            `json:"severity"`
-	Signal      string            `json:"signal,omitempty"`
-	Patterns    []patternIdentity `json:"patterns,omitempty"`
-	Packages    []string          `json:"packages,omitempty"`
-	Message     string            `json:"message,omitempty"`
-	MoreInfoURL string            `json:"more_info_url,omitempty"`
-	References  []string          `json:"references,omitempty"`
-}
-
-// ruleIdentities projects a loaded RuleSet onto one compact JSON identity
-// line per rule, in rule order (store.RulesDigest sorts them).
+// ruleIdentities encodes each loaded rule as one compact JSON identity line
+// for the audit rules digest, in rule order (store.RulesDigest sorts them).
+// Marshaling the whole rule — rather than an allow-list projection — keeps
+// the digest honest by construction: every exported field (today and in
+// future rule-schema versions, including the pattern regexes themselves) is
+// covered, so two rule sets that differ in any detection-relevant content
+// cannot claim the same digest. encoding/json skips the unexported compiled
+// state, so this marshals only the declarative rule content.
 func ruleIdentities(rs *rules.RuleSet) []string {
 	all := rs.All()
 	out := make([]string, 0, len(all))
 	for _, r := range all {
-		id := ruleIdentity{
-			ID:          r.ID,
-			Kind:        r.Kind,
-			Scanner:     r.Scanner,
-			Category:    r.Category,
-			Severity:    r.Severity,
-			Signal:      r.Signal,
-			Packages:    r.Packages,
-			Message:     r.Message,
-			MoreInfoURL: r.MoreInfoURL,
-			References:  r.References,
-		}
-		for _, p := range r.Patterns {
-			id.Patterns = append(id.Patterns, patternIdentity{Regex: p.Regex, Description: p.Description})
-		}
-		b, err := json.Marshal(id)
+		b, err := json.Marshal(r)
 		if err != nil {
-			// Plain string/slice fields cannot fail to marshal; fall back to
-			// a content-free identity so the digest still varies per rule set.
+			// Rule fields are plain strings and slices and cannot fail to
+			// marshal; fall back to a content-free identity so the digest
+			// still varies per rule set.
 			b = []byte(fmt.Sprintf("%q", r.ID))
 		}
 		out = append(out, string(b))

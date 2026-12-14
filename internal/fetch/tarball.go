@@ -57,6 +57,18 @@ func (t *TarballFetcher) Fetch(ctx context.Context, url string, opts FetchOption
 		}
 	}
 
+	// An archive that yields no in-scope files must not earn an unqualified
+	// PASS: the scan would run over nothing. Fail closed with a coverage
+	// warning (empty archive, or SubPath matched no entry).
+	if len(files) == 0 {
+		coverage = append(coverage, CoverageWarning{
+			Type:     "coverage-incomplete",
+			Severity: "MEDIUM",
+			Check:    "archive-empty",
+			Message:  "Archive yielded no in-scope files to scan (empty archive or SubPath matched no entry)",
+		})
+	}
+
 	repo := &Repo{
 		URL:              url,
 		Platform:         "tarball",

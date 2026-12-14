@@ -5,6 +5,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -264,6 +266,63 @@ func TestExtractZip_HealthyArchiveNoWarnings(t *testing.T) {
 	}
 	if string(files["readme.txt"]) != "hello" {
 		t.Errorf("file content mismatch: %q", files["readme.txt"])
+	}
+}
+
+// An archive that yields no in-scope files (empty archive, or SubPath that
+// matches no entry) must not let the scan run over nothing and PASS: Fetch
+// has to report a coverage-incomplete warning so the verdict is degraded.
+func TestFetch_EmptyScopeYieldsCoverageWarning(t *testing.T) {
+	healthy := buildStoredZip(t, "repo-main/readme.txt", "hello")
+
+	var emptyBuf bytes.Buffer
+	zw := zip.NewWriter(&emptyBuf)
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	empty := emptyBuf.Bytes()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/empty.zip":
+			w.Write(empty)
+		case "/healthy.zip":
+			w.Write(healthy)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cases := []struct {
+		name     string
+		url      string
+		subPath  string
+		wantWarn bool
+	}{
+		{"subpath matches nothing", srv.URL + "/healthy.zip", "nomatch/", true},
+		{"empty archive", srv.URL + "/empty.zip", "", true},
+		{"healthy archive", srv.URL + "/healthy.zip", "", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			repo, err := (&TarballFetcher{}).Fetch(context.Background(), tc.url, FetchOptions{SubPath: tc.subPath})
+			if err != nil {
+				t.Fatalf("Fetch: %v", err)
+			}
+			var found bool
+			for _, cw := range repo.CoverageWarnings {
+				if cw.Type == "coverage-incomplete" && cw.Check == "archive-empty" {
+					found = true
+				}
+			}
+			if tc.wantWarn && !found {
+				t.Errorf("no archive-empty coverage warning; warnings = %+v", repo.CoverageWarnings)
+			}
+			if !tc.wantWarn && len(repo.CoverageWarnings) != 0 {
+				t.Errorf("healthy archive produced warnings: %+v", repo.CoverageWarnings)
+			}
+		})
 	}
 }
 
