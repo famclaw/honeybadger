@@ -300,7 +300,7 @@ func (g *GitHubFetcher) fetchFileRaw(ctx context.Context, owner, repo, filePath,
 	if err != nil {
 		return nil, fmt.Errorf("creating raw request for %s: %w", filePath, err)
 	}
-	req.Header.Set("Accept", "application/vnd.github.raw")
+	req.Header.Set("Accept", "application/vnd.github.raw+json")
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}

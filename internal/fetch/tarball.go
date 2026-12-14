@@ -289,22 +289,17 @@ func (l *LocalFetcher) Fetch(ctx context.Context, path string, opts FetchOptions
 	}
 
 	// Try to read HEAD SHA from .git. The ref target must stay inside
-	// .git: a hostile HEAD file must not turn the SHA lookup into an
-	// arbitrary-file read on the scanner host.
+	// .git, and symlinks are resolved before the containment check: a
+	// hostile ref path or a symlink planted at the ref must not turn the
+	// SHA lookup into an arbitrary-file read with host permissions.
 	sha := ""
 	headFile := filepath.Join(path, ".git", "HEAD")
 	if headData, err := os.ReadFile(headFile); err == nil {
 		headStr := strings.TrimSpace(string(headData))
 		if strings.HasPrefix(headStr, "ref: ") {
 			refPath := strings.TrimPrefix(headStr, "ref: ")
-			refFile := filepath.Join(path, ".git", refPath)
-			gitDir := filepath.Join(path, ".git")
-			if abs, aerr := filepath.Abs(gitDir); aerr == nil {
-				gitDir = abs
-			}
-			if abs, aerr := filepath.Abs(refFile); aerr == nil {
-				refFile = abs
-			}
+			gitDir := resolveForContainment(filepath.Join(path, ".git"))
+			refFile := resolveForContainment(filepath.Join(path, ".git", refPath))
 			if pathWithinRoot(gitDir, refFile) {
 				if refData, err := os.ReadFile(refFile); err == nil {
 					sha = strings.TrimSpace(string(refData))
@@ -624,6 +619,21 @@ func pathWithinRoot(root, target string) bool {
 	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
+// resolveForContainment prepares a path for pathWithinRoot: symlinks are
+// resolved first so the check sees the real target, then the path is made
+// absolute. A path that cannot be symlink-resolved (broken link, missing
+// file) falls back to its absolute lexical form, which the containment
+// check still rejects when it points outside the root.
+func resolveForContainment(p string) string {
+	if r, err := filepath.EvalSymlinks(p); err == nil {
+		p = r
+	}
+	if a, err := filepath.Abs(p); err == nil {
+		p = a
+	}
+	return p
+}
+
 // containsNullByte checks if a byte slice contains a null byte (binary indicator).
 func containsNullByte(data []byte) bool {
 	for _, b := range data {
@@ -716,24 +726,30 @@ func destinationAllowed(ip net.IP) bool {
 	return true
 }
 
-// checkDestinationHost resolves host and enforces the destination policy
-// before any connection is made.
-func checkDestinationHost(host string) error {
+// validatedDialAddr resolves host, enforces the destination policy, and
+// returns the address to dial. The connection goes to the exact IP that
+// passed the check, so a DNS server that answers differently on a second
+// lookup (rebinding) cannot steer the connection at an internal address.
+// TLS continues to verify the original hostname: net/http sets ServerName
+// from the request URL, independently of the dial address.
+func validatedDialAddr(host, port string) (string, error) {
 	ips, err := net.LookupIP(host)
 	if err != nil {
-		return fmt.Errorf("tarball: resolving %s: %w", host, err)
+		return "", fmt.Errorf("tarball: resolving %s: %w", host, err)
 	}
 	for _, ip := range ips {
-		if !destinationAllowed(ip) {
-			return fmt.Errorf("tarball: destination %s (%s) is a blocked internal address; set HONEYBADGER_TARBALL_ALLOWED_CIDRS to allow it explicitly", host, ip)
+		if destinationAllowed(ip) {
+			return net.JoinHostPort(ip.String(), port), nil
 		}
 	}
-	return nil
+	return "", fmt.Errorf("tarball: destination %s resolves only to blocked internal addresses; set HONEYBADGER_TARBALL_ALLOWED_CIDRS to allow them explicitly", host)
 }
 
 // newTarballClient returns an HTTP client that enforces the destination
 // policy on every connection, including redirect targets, so a malicious or
 // compromised URL cannot make the scanner host reach internal destinations.
+// The policy check and the connection use the same resolved IP, closing the
+// DNS-rebinding window between validation and dial.
 func newTarballClient() *http.Client {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	baseDial := tr.DialContext
@@ -741,14 +757,15 @@ func newTarballClient() *http.Client {
 		baseDial = (&net.Dialer{}).DialContext
 	}
 	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-		host, _, err := net.SplitHostPort(addr)
+		host, port, err := net.SplitHostPort(addr)
 		if err != nil {
 			return nil, fmt.Errorf("tarball: invalid dial address %q: %w", addr, err)
 		}
-		if err := checkDestinationHost(host); err != nil {
+		dialAddr, err := validatedDialAddr(host, port)
+		if err != nil {
 			return nil, err
 		}
-		return baseDial(ctx, network, addr)
+		return baseDial(ctx, network, dialAddr)
 	}
 	return &http.Client{Timeout: 30 * time.Second, Transport: tr}
 }

@@ -261,12 +261,17 @@ func TestGitHubFetcherEncodingNoneRawFallback(t *testing.T) {
 		})
 	})
 	mux.HandleFunc("/repos/test-owner/test-repo/contents/", func(w http.ResponseWriter, r *http.Request) {
-		if strings.Contains(r.Header.Get("Accept"), "application/vnd.github.raw") {
+		switch accept := r.Header.Get("Accept"); {
+		case accept == "application/vnd.github.raw+json":
 			w.Write(rawContent)
-			return
+		case strings.Contains(accept, "raw"):
+			// The fetcher must request the documented raw+json media type;
+			// a bare or unknown raw type must fail as the real API does.
+			http.Error(w, `{"message":"Not Acceptable"}`, http.StatusNotAcceptable)
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			json.NewEncoder(w).Encode(map[string]any{"encoding": "none"})
 		}
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{"encoding": "none"})
 	})
 	mux.HandleFunc("/repos/test-owner/test-repo/contributors", func(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte(`[]`))
@@ -307,12 +312,17 @@ func TestGitHubFetcherRawFallbackBoundedBySizeCap(t *testing.T) {
 		})
 	})
 	mux.HandleFunc("/repos/test-owner/test-repo/contents/", func(w http.ResponseWriter, r *http.Request) {
-		if strings.Contains(r.Header.Get("Accept"), "application/vnd.github.raw") {
+		switch accept := r.Header.Get("Accept"); {
+		case accept == "application/vnd.github.raw+json":
 			w.Write(rawContent)
-			return
+		case strings.Contains(accept, "raw"):
+			// The fetcher must request the documented raw+json media type;
+			// a bare or unknown raw type must fail as the real API does.
+			http.Error(w, `{"message":"Not Acceptable"}`, http.StatusNotAcceptable)
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			json.NewEncoder(w).Encode(map[string]any{"encoding": "none"})
 		}
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{"encoding": "none"})
 	})
 	mux.HandleFunc("/repos/test-owner/test-repo/contributors", func(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte(`[]`))
@@ -339,6 +349,68 @@ func TestGitHubFetcherRawFallbackBoundedBySizeCap(t *testing.T) {
 	}
 	if !highWarn {
 		t.Errorf("expected HIGH size-cap coverage warning, got %+v", repo.CoverageWarnings)
+	}
+}
+
+func TestLocalFetcherGitRefSymlinkAndTraversalNotRead(t *testing.T) {
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repo")
+	gitDir := filepath.Join(repoDir, ".git")
+	if err := os.MkdirAll(filepath.Join(gitDir, "refs", "heads"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	secretFile := filepath.Join(tmp, "outside.txt")
+	if err := os.WriteFile(secretFile, []byte(fakeSecret()), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(gitDir, "HEAD"), []byte("ref: refs/heads/main\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// A symlink planted at the legit ref path must not be followed with
+	// host permissions when reading the SHA.
+	if err := os.Symlink(secretFile, filepath.Join(gitDir, "refs", "heads", "main")); err != nil {
+		t.Fatal(err)
+	}
+	repo, err := (&LocalFetcher{}).Fetch(context.Background(), repoDir, FetchOptions{})
+	if err != nil {
+		t.Fatalf("Fetch with symlinked git ref failed: %v", err)
+	}
+	if repo.SHA != "" {
+		t.Errorf("SHA %q was read through a symlink planted at the git ref path", repo.SHA)
+	}
+
+	// A parent-relative ref must stay rejected lexically as well.
+	if err := os.WriteFile(filepath.Join(gitDir, "HEAD"), []byte("ref: ../../outside.txt\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	repo, err = (&LocalFetcher{}).Fetch(context.Background(), repoDir, FetchOptions{})
+	if err != nil {
+		t.Fatalf("Fetch with traversing git ref failed: %v", err)
+	}
+	if repo.SHA != "" {
+		t.Errorf("SHA %q was read through a parent-relative git ref", repo.SHA)
+	}
+
+	// A genuine ref file inside .git is still read.
+	if err := os.Remove(filepath.Join(gitDir, "HEAD")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(gitDir, "HEAD"), []byte("ref: refs/heads/main\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(gitDir, "refs", "heads", "main")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(gitDir, "refs", "heads", "main"), []byte("abc123def456\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	repo, err = (&LocalFetcher{}).Fetch(context.Background(), repoDir, FetchOptions{})
+	if err != nil {
+		t.Fatalf("Fetch with genuine git ref failed: %v", err)
+	}
+	if repo.SHA != "abc123def456" {
+		t.Errorf("SHA = %q, want %q", repo.SHA, "abc123def456")
 	}
 }
 
