@@ -367,6 +367,50 @@ func TestCLI_ReuseReceiptPrecedesPassEvent(t *testing.T) {
 	}
 }
 
+// Regression: the current fetch's coverage state is part of the trust
+// decision. Coverage warnings do not change repo.Files, so the source
+// digest alone cannot see them: a PASS recorded by an earlier clean scan
+// must not authorize a later invocation whose fetch is
+// coverage-incomplete. Reuse must be refused and the full scan must run,
+// degrading the verdict.
+func TestCLI_ReuseRefusedOnCoverageWarnings(t *testing.T) {
+	dir := testfixture.WriteToDir(t, testfixture.CleanRepo())
+	dbPath := filepath.Join(t.TempDir(), "audit.jsonl")
+	installedSHA := engine.ComputeRepoHash(testfixture.CleanRepo())
+
+	// First scan records the trusted PASS from a clean fetch.
+	cmd1 := exec.Command(testBinary, "scan", dir,
+		"--db", dbPath,
+		"--paranoia", "family", "--format", "ndjson", "--offline")
+	out1, _ := cmd1.CombinedOutput()
+	if verdict, _ := findResultEvent(t, out1)["verdict"].(string); verdict != "PASS" {
+		t.Fatalf("first scan verdict = %q, want PASS\n%s", verdict, out1)
+	}
+
+	// Add an out-of-tree symlink: the linked content lives outside the
+	// scanned tree, so the fetch is coverage-incomplete even though
+	// repo.Files (and therefore the source digest) is unchanged.
+	outside := filepath.Join(filepath.Dir(dir), "outside.txt")
+	if err := os.WriteFile(outside, []byte("outside: true"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(dir, "link.txt")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+
+	cmd2 := exec.Command(testBinary, "scan", dir,
+		"--db", dbPath,
+		"--installed-sha", installedSHA,
+		"--paranoia", "family", "--format", "ndjson", "--offline")
+	out2, _ := cmd2.CombinedOutput()
+	if verdict, _ := findResultEvent(t, out2)["verdict"].(string); verdict == "PASS" {
+		t.Errorf("stale clean-scan PASS authorized a coverage-incomplete fetch\n%s", out2)
+	}
+	if !strings.Contains(string(out2), "coverage-incomplete") {
+		t.Errorf("missing coverage-incomplete warning in output\n%s", out2)
+	}
+}
+
 // Regression: the operator --ignore-file is part of the audit trust
 // fingerprint. A PASS recorded under an operator suppression policy must
 // not authorize an invocation without it (or under a different policy),

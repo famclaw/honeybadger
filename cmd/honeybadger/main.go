@@ -379,11 +379,19 @@ func run(cfg runConfig) (int, error) {
 	// for this exact source content under the same policy (paranoia +
 	// rules digest + trust decision + network tier + operator ignore-file
 	// digest + tool manifest/baseline digests + tool hash digest + LLM
-	// identity digest + expected check coverage).
+	// identity digest + expected check coverage + a fetch with zero
+	// coverage warnings).
 	// Without a trusted record the full scan runs — fail-closed.
 	if cfg.InstalledSHA != "" && !cfg.Force && iodErr == nil && tmdErr == nil && tbdErr == nil {
+		// The current fetch's coverage state joins the trust decision:
+		// coverage warnings (out-of-tree symlinks, unreadable files,
+		// unopenable ZIP entries) do not change repo.Files, so the
+		// source digest alone cannot see them. A PASS recorded by an
+		// earlier clean scan must not authorize this invocation while
+		// its fetch is coverage-incomplete; any warning forces the
+		// full scan, whose verdict reflects the warnings.
 		archiveHash := engine.ComputeRepoHash(repo)
-		if archiveHash == cfg.InstalledSHA && cfg.DBPath != "" {
+		if archiveHash == cfg.InstalledSHA && cfg.DBPath != "" && len(repo.CoverageWarnings) == 0 {
 			trusted, terr := store.FindTrustedPass(cfg.DBPath, store.TrustQuery{
 				SourceDigest:         archiveHash,
 				EffectiveParanoia:    effectiveParanoia,
