@@ -125,7 +125,7 @@ func (g *GitHubFetcher) Fetch(ctx context.Context, url string, opts FetchOptions
 		})
 	}
 
-	treePaths, err := g.fetchTree(ctx, owner, repoName, ref, token, repo)
+	treeEntries, err := g.fetchTree(ctx, owner, repoName, ref, token, repo)
 	if err != nil {
 		if !errors.Is(err, errQuotaExhausted) {
 			return nil, fmt.Errorf("github: fetching file tree: %w", err)
@@ -136,7 +136,7 @@ func (g *GitHubFetcher) Fetch(ctx context.Context, url string, opts FetchOptions
 			Check:    "github-quota",
 			Message:  fmt.Sprintf("GitHub API quota exhausted before the file tree could be listed; nothing was scanned. %s", g.quotaResumeHint()),
 		})
-		treePaths = nil
+		treeEntries = nil
 	}
 
 	// 3. File contents
@@ -146,15 +146,15 @@ func (g *GitHubFetcher) Fetch(ctx context.Context, url string, opts FetchOptions
 	// Enumerate the scannable candidates (non-binary, subpath-filtered) first so
 	// we can cap the number of per-file downloads; a huge tree must not trigger
 	// unbounded content API calls.
-	candidates := make([]string, 0, len(treePaths))
-	for _, path := range treePaths {
-		if isBinaryExtension(path) {
+	candidates := make([]treeEntry, 0, len(treeEntries))
+	for _, entry := range treeEntries {
+		if isBinaryExtension(entry.path) {
 			continue
 		}
-		if opts.SubPath != "" && !strings.HasPrefix(path, opts.SubPath) {
+		if opts.SubPath != "" && !strings.HasPrefix(entry.path, opts.SubPath) {
 			continue
 		}
-		candidates = append(candidates, path)
+		candidates = append(candidates, entry)
 	}
 	maxFiles := maxFileCount()
 	if len(candidates) > maxFiles {
@@ -173,14 +173,22 @@ func (g *GitHubFetcher) Fetch(ctx context.Context, url string, opts FetchOptions
 	cacheEnabled := cacheDir != "" && sha != ""
 
 	quotaStop := false
-	for _, path := range candidates {
+	for _, cand := range candidates {
+		path := cand.path
 		if strings.ToUpper(filepath.Base(path)) == "SECURITY.MD" {
 			hasSecurityMD = true
 		}
 		if cacheEnabled {
 			if cached, err := loadCachedFile(cacheDir, owner, repoName, sha, path); err == nil {
-				repo.Files[path] = cached
-				continue
+				// A cache hit is trusted only when it matches the git blob SHA
+				// the tree reports for this commit. A mismatch means the entry
+				// on disk is corrupted or pre-seeded: drop it and re-fetch so
+				// sanitized content can never be scanned as clean.
+				if cand.sha == "" || gitBlobSHA(cached) == cand.sha {
+					repo.Files[path] = cached
+					continue
+				}
+				os.Remove(cachedFilePath(cacheDir, owner, repoName, sha, path))
 			}
 		}
 		// Forecast: stop before issuing a request that quota headers say will fail.
@@ -331,9 +339,17 @@ func (g *GitHubFetcher) resolveCommitSHA(ctx context.Context, owner, repo, branc
 	return data.SHA, nil
 }
 
+// treeEntry is one blob from the recursive tree response. SHA is the git
+// object SHA-1 of the blob content at this ref, used to verify resume cache
+// entries; it is empty only when the API omits it.
+type treeEntry struct {
+	path string
+	sha  string
+}
+
 // fetchTree retrieves the recursive file tree for a ref (commit SHA or branch).
 // Sets treeTruncated on the repo if the GitHub API truncated the tree response.
-func (g *GitHubFetcher) fetchTree(ctx context.Context, owner, repoName, ref, token string, repo *Repo) ([]string, error) {
+func (g *GitHubFetcher) fetchTree(ctx context.Context, owner, repoName, ref, token string, repo *Repo) ([]treeEntry, error) {
 	path := fmt.Sprintf("/repos/%s/%s/git/trees/%s?recursive=1", owner, repoName, ref)
 	body, _, err := g.githubAPI(ctx, path, token)
 	if err != nil {
@@ -344,6 +360,7 @@ func (g *GitHubFetcher) fetchTree(ctx context.Context, owner, repoName, ref, tok
 		Tree      []struct {
 			Path string `json:"path"`
 			Type string `json:"type"`
+			SHA  string `json:"sha"`
 		} `json:"tree"`
 	}
 	if err := json.Unmarshal(body, &data); err != nil {
@@ -357,13 +374,13 @@ func (g *GitHubFetcher) fetchTree(ctx context.Context, owner, repoName, ref, tok
 			Message:  fmt.Sprintf("GitHub tree API returned truncated: true — %s is too large to enumerate fully; some files were not scanned", repo.Name),
 		})
 	}
-	var paths []string
+	var entries []treeEntry
 	for _, entry := range data.Tree {
 		if entry.Type == "blob" {
-			paths = append(paths, entry.Path)
+			entries = append(entries, treeEntry{path: entry.Path, sha: entry.SHA})
 		}
 	}
-	return paths, nil
+	return entries, nil
 }
 
 // fetchFileContent retrieves a single file's content via the contents API,

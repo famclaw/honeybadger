@@ -2,7 +2,9 @@ package fetch
 
 import (
 	"context"
+	"crypto/sha1"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -15,6 +17,15 @@ import (
 	"testing"
 	"time"
 )
+
+// testBlobSHA computes the git object SHA-1 for a blob independently of the
+// production helper, so the mock behaves like the real GitHub tree API.
+func testBlobSHA(content []byte) string {
+	h := sha1.New()
+	fmt.Fprintf(h, "blob %d\x00", len(content))
+	h.Write(content)
+	return hex.EncodeToString(h.Sum(nil))
+}
 
 // quotaTestServer is a configurable GitHub API mock. Content requests succeed
 // until successesRemaining is exhausted, then return 403 rate-limited with a
@@ -43,7 +54,9 @@ func (s *quotaTestServer) currentSHA() string {
 
 func (s *quotaTestServer) handler() http.Handler {
 	mux := http.NewServeMux()
-	b64 := base64.StdEncoding.EncodeToString([]byte("package main\n"))
+	pkgMain := []byte("package main\n")
+	b64 := base64.StdEncoding.EncodeToString(pkgMain)
+	blobSHA := testBlobSHA(pkgMain)
 
 	mux.HandleFunc("/repos/test-owner/test-repo", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-RateLimit-Limit", "60")
@@ -70,7 +83,7 @@ func (s *quotaTestServer) handler() http.Handler {
 		w.Header().Set("Content-Type", "application/json")
 		tree := make([]map[string]string, 0, len(s.treePaths))
 		for _, p := range s.treePaths {
-			tree = append(tree, map[string]string{"path": p, "type": "blob"})
+			tree = append(tree, map[string]string{"path": p, "type": "blob", "sha": blobSHA})
 		}
 		json.NewEncoder(w).Encode(map[string]interface{}{"tree": tree})
 	})
@@ -442,5 +455,71 @@ func TestStoreCachedFileAtomicAndPruned(t *testing.T) {
 	// The kept entry must survive pruning.
 	if _, err := loadCachedFile(cacheDir, "o", "r", "sha1", "a.go"); err != nil {
 		t.Errorf("kept cache entry was removed by prune: %v", err)
+	}
+}
+
+// TestDefaultCacheDirOptOut verifies the resume cache can be disabled: a
+// set-but-empty HONEYBADGER_CACHE_DIR means "no cache", while a set path is
+// used as-is.
+func TestDefaultCacheDirOptOut(t *testing.T) {
+	t.Setenv("HONEYBADGER_CACHE_DIR", "")
+	if got := DefaultCacheDir(); got != "" {
+		t.Errorf("set-but-empty HONEYBADGER_CACHE_DIR must disable the cache, got %q", got)
+	}
+
+	custom := filepath.Join(t.TempDir(), "hb")
+	t.Setenv("HONEYBADGER_CACHE_DIR", custom)
+	if got := DefaultCacheDir(); got != custom {
+		t.Errorf("DefaultCacheDir() = %q, want %q", got, custom)
+	}
+}
+
+// TestGitHubCorruptedCacheEntryRejected verifies a cache entry that does not
+// match the commit-pinned git blob SHA is treated as a miss, re-fetched from
+// the API, and replaced on disk — a pre-seeded or corrupted entry can never
+// cause a sanitized scan reported as clean.
+func TestGitHubCorruptedCacheEntryRejected(t *testing.T) {
+	srv, s := newQuotaTestServer(t, 100)
+	cacheDir := t.TempDir()
+	tampered := []byte("SANITIZED-PAYLOAD\n")
+	if err := storeCachedFile(cacheDir, "test-owner", "test-repo", "abc123def456", "a.go", tampered); err != nil {
+		t.Fatalf("seeding tampered cache entry: %v", err)
+	}
+
+	reqsBefore := s.contentReqs.Load()
+	repo, err := (&GitHubFetcher{BaseURL: srv.URL}).Fetch(context.Background(), "https://github.com/test-owner/test-repo", FetchOptions{CacheDir: cacheDir})
+	if err != nil {
+		t.Fatalf("Fetch failed: %v", err)
+	}
+	if gotReqs := int(s.contentReqs.Load() - reqsBefore); gotReqs != 8 {
+		t.Errorf("tampered entry served without refetch: %d content requests, want 8", gotReqs)
+	}
+	if string(repo.Files["a.go"]) != "package main\n" {
+		t.Errorf("a.go content = %q, want the real fetched content", repo.Files["a.go"])
+	}
+	fixed, err := loadCachedFile(cacheDir, "test-owner", "test-repo", "abc123def456", "a.go")
+	if err != nil || string(fixed) != "package main\n" {
+		t.Errorf("cache entry not repaired: content=%q err=%v", fixed, err)
+	}
+}
+
+// TestCacheEntryTTLExpiry verifies cache entries expire: an entry older than
+// the retention TTL is removed and treated as a miss, so fetched content
+// (which may include detected-secret text) never persists indefinitely.
+func TestCacheEntryTTLExpiry(t *testing.T) {
+	cacheDir := t.TempDir()
+	if err := storeCachedFile(cacheDir, "o", "r", "sha1", "a.go", []byte("x")); err != nil {
+		t.Fatalf("storeCachedFile: %v", err)
+	}
+	p := cachedFilePath(cacheDir, "o", "r", "sha1", "a.go")
+	old := time.Now().Add(-8 * 24 * time.Hour)
+	if err := os.Chtimes(p, old, old); err != nil {
+		t.Fatalf("chtimes: %v", err)
+	}
+	if _, err := loadCachedFile(cacheDir, "o", "r", "sha1", "a.go"); err == nil {
+		t.Error("expired entry was served; want a cache miss")
+	}
+	if _, err := os.Stat(p); !os.IsNotExist(err) {
+		t.Error("expired entry was not removed from disk")
 	}
 }

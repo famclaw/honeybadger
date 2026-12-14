@@ -49,6 +49,7 @@ func main() {
 	toolBaseline := flag.String("tool-baseline", "", "path to approved MCP tools/list JSON for rug-pull diffing")
 	ignoreFile := flag.String("ignore-file", "", "path to operator-supplied .honeybadgerignore policy")
 	trustTargetIgnore := flag.Bool("trust-target-ignore", false, "trust target-authored .honeybadgerignore (default: false)")
+	noCache := flag.Bool("no-cache", false, "disable the commit-pinned resume cache (fetched files are not persisted to disk)")
 	// --mcp-server and --version are handled before flag.Parse (see below)
 
 	// Extract subcommand before parsing flags.
@@ -158,6 +159,7 @@ func main() {
 		ToolBaseline:      *toolBaseline,
 		IgnoreFile:        *ignoreFile,
 		TrustTargetIgnore: *trustTargetIgnore,
+		NoCache:           *noCache,
 	}
 	exitCode, err := run(cfg)
 	if err != nil {
@@ -190,6 +192,7 @@ type runConfig struct {
 	ToolBaseline      string
 	IgnoreFile        string
 	TrustTargetIgnore bool
+	NoCache           bool
 }
 
 func run(cfg runConfig) (int, error) {
@@ -270,14 +273,19 @@ func run(cfg runConfig) (int, error) {
 		sf.Reader = os.Stdin
 	}
 
+	// Commit-pinned resume cache: a quota-exhausted rerun continues from
+	// already-fetched files instead of starting over. --no-cache or an empty
+	// HONEYBADGER_CACHE_DIR disables persistence entirely; a non-empty
+	// HONEYBADGER_CACHE_DIR relocates it.
+	cacheDir := fetch.DefaultCacheDir()
+	if cfg.NoCache {
+		cacheDir = ""
+	}
 	fetchOpts := fetch.FetchOptions{
 		GithubToken: cfg.GithubToken,
 		GitlabToken: cfg.GitlabToken,
 		SubPath:     cfg.SubPath,
-		// Commit-pinned resume cache: a quota-exhausted rerun continues from
-		// already-fetched files instead of starting over. HONEYBADGER_CACHE_DIR
-		// overrides the location.
-		CacheDir: fetch.DefaultCacheDir(),
+		CacheDir:    cacheDir,
 	}
 
 	// Surface the GitHub auth mode (never the token) so an unauthenticated

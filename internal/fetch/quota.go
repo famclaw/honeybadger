@@ -1,7 +1,9 @@
 package fetch
 
 import (
+	"crypto/sha1"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/http"
@@ -12,6 +14,11 @@ import (
 	"sync"
 	"time"
 )
+
+// cacheEntryTTL bounds how long a resume cache entry survives. Fetched
+// content is repository source that may include text the secrets scanner
+// flags, so entries expire instead of persisting indefinitely.
+const cacheEntryTTL = 168 * time.Hour
 
 // errQuotaExhausted is the sentinel wrapped by QuotaExhaustedError. Callers
 // use errors.Is to detect that the GitHub API quota is gone and further
@@ -130,16 +137,37 @@ func cachedFilePath(cacheDir, owner, repo, sha, path string) string {
 }
 
 // loadCachedFile returns previously cached content for a repo file, or an
-// error when no cache entry exists (cache miss → fetch from the API).
+// error when no usable cache entry exists (cache miss → fetch from the API).
+// Entries older than cacheEntryTTL are removed and treated as misses.
 func loadCachedFile(cacheDir, owner, repo, sha, path string) ([]byte, error) {
-	return os.ReadFile(cachedFilePath(cacheDir, owner, repo, sha, path))
+	p := cachedFilePath(cacheDir, owner, repo, sha, path)
+	if info, err := os.Stat(p); err == nil && time.Since(info.ModTime()) > cacheEntryTTL {
+		os.Remove(p)
+		return nil, os.ErrNotExist
+	}
+	return os.ReadFile(p)
+}
+
+// gitBlobSHA computes the git object SHA-1 for a blob ("blob <len>\0" +
+// content), matching the sha the GitHub tree API reports for each file.
+// Resume cache entries are verified against it before being trusted, so a
+// corrupted or pre-seeded entry cannot substitute sanitized content.
+func gitBlobSHA(content []byte) string {
+	h := sha1.New()
+	fmt.Fprintf(h, "blob %d\x00", len(content))
+	h.Write(content)
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 // storeCachedFile writes fetched content to the resume cache atomically:
 // content lands in a temp file in the same directory and is renamed into
 // place, so an interrupted run can never leave a truncated entry that a
-// later resume would scan as complete. Entries are owner-only (0700 dirs,
-// 0600 files); cached content is repository source, never credentials.
+// later resume would scan as complete. Cached content is repository source
+// and may include text the secrets scanner flags; entries are therefore
+// owner-only (0700 dirs, 0600 files), expire after cacheEntryTTL, and are
+// verified against the commit-pinned git blob SHA before being trusted.
+// The cache is disabled entirely by --no-cache or an empty
+// HONEYBADGER_CACHE_DIR.
 func storeCachedFile(cacheDir, owner, repo, sha, path string, content []byte) error {
 	p := cachedFilePath(cacheDir, owner, repo, sha, path)
 	dir := filepath.Dir(p)
@@ -207,12 +235,14 @@ func AuthModeNote(authenticated bool) string {
 	return "GitHub API: unauthenticated (60 requests/hour); set GITHUB_TOKEN to raise quota"
 }
 
-// DefaultCacheDir returns the resumable-fetch cache directory. The
-// HONEYBADGER_CACHE_DIR environment variable overrides it; otherwise the OS
-// user cache directory is used. Returns "" when no suitable location exists,
-// which disables the resume cache (fetch behavior then matches a cold run).
+// DefaultCacheDir returns the resumable-fetch cache directory. Setting
+// HONEYBADGER_CACHE_DIR to a path uses that directory; setting it to an
+// empty value disables the cache entirely (explicit opt-out). When the
+// variable is unset, the OS user cache directory is used. Returns "" when
+// caching is disabled or no suitable location exists, which makes fetch
+// behavior match a cold run.
 func DefaultCacheDir() string {
-	if s := os.Getenv("HONEYBADGER_CACHE_DIR"); s != "" {
+	if s, ok := os.LookupEnv("HONEYBADGER_CACHE_DIR"); ok {
 		return s
 	}
 	if d, err := os.UserCacheDir(); err == nil && d != "" {
