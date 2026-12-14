@@ -208,10 +208,11 @@ func TestLocalFetcher_UnreadableFileYieldsCoverageWarning(t *testing.T) {
 	}
 }
 
-// Non-regular entries (broken symlinks, symlinks to directories, symlinks to
-// readable files, sockets, FIFOs) are not scannable source content and must
-// not produce coverage warnings — a repo that legitimately contains symlinks
-// would otherwise be degraded to INCOMPLETE/WARN with nothing unscanned.
+// Symlinks that lose no content must not produce coverage warnings: an
+// in-tree target is walked as a regular file in its own right, and a broken
+// link has nothing to scan. Out-of-tree links do warn — see
+// TestLocalFetcher_OutOfTreeSymlinkWarns. Sockets, FIFOs, and devices are
+// skipped silently because opening a FIFO can block.
 func TestLocalFetcher_SymlinksDoNotWarn(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "real.txt"), []byte("fine"), 0o644); err != nil {
@@ -255,6 +256,61 @@ func TestLocalFetcher_SymlinksDoNotWarn(t *testing.T) {
 	for name, content := range repo.Files {
 		if strings.Contains(name, "link") {
 			t.Errorf("non-regular entry %q was scanned as %q", name, content)
+		}
+	}
+}
+
+func TestLocalFetcher_OutOfTreeSymlinkWarns(t *testing.T) {
+	base := t.TempDir()
+	shared := filepath.Join(base, "shared")
+	if err := os.Mkdir(shared, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(shared, "config.yaml"), []byte("outside: true"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	repoDir := filepath.Join(base, "repo")
+	if err := os.Mkdir(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "inside.txt"), []byte("fine"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Symlinks whose targets live outside the walked root: the linked
+	// content is never scanned, so each link must degrade the verdict
+	// via a coverage warning instead of being dropped silently.
+	links := []struct{ name, target string }{
+		{"rel-link.txt", filepath.Join("..", "shared", "config.yaml")},
+		{"abs-link.txt", filepath.Join(shared, "config.yaml")},
+		{"dir-link", shared},
+	}
+	for _, l := range links {
+		if err := os.Symlink(l.target, filepath.Join(repoDir, l.name)); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+	}
+
+	repo, err := (&LocalFetcher{}).Fetch(context.Background(), repoDir, FetchOptions{})
+	if err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+	warned := map[string]bool{}
+	for _, w := range repo.CoverageWarnings {
+		if w.Type == "coverage-incomplete" {
+			warned[w.File] = true
+		}
+	}
+	for _, l := range links {
+		if !warned[filepath.ToSlash(l.name)] {
+			t.Errorf("out-of-tree symlink %s produced no coverage warning; warnings = %+v", l.name, repo.CoverageWarnings)
+		}
+	}
+	if _, ok := repo.Files["inside.txt"]; !ok {
+		t.Errorf("in-tree file missing; keys = %v", keysOf(repo.Files))
+	}
+	for name := range repo.Files {
+		if strings.Contains(name, "link") {
+			t.Errorf("out-of-tree symlink %q was scanned as content", name)
 		}
 	}
 }

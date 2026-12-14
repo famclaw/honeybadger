@@ -109,6 +109,18 @@ func (l *LocalFetcher) Fetch(ctx context.Context, path string, opts FetchOptions
 		root = filepath.Join(path, opts.SubPath)
 	}
 
+	// Resolve the walked root so symlink targets are compared against
+	// the real location: under a symlinked path (e.g. /tmp on macOS)
+	// every in-tree link would otherwise look out-of-tree.
+	rootReal, rerr := filepath.EvalSymlinks(root)
+	if rerr != nil {
+		if abs, aerr := filepath.Abs(root); aerr == nil {
+			rootReal = abs
+		} else {
+			rootReal = root
+		}
+	}
+
 	err = filepath.Walk(root, func(fpath string, info os.FileInfo, err error) error {
 		if err != nil {
 			return err
@@ -128,14 +140,38 @@ func (l *LocalFetcher) Fetch(ctx context.Context, path string, opts FetchOptions
 			return nil
 		}
 
-		// Only regular files are scannable repo content. Symlinks
-		// (broken, pointing at a directory, or pointing outside the
-		// tree), sockets, FIFOs, and devices have no readable in-repo
-		// content of their own: warning on their open/read failures
-		// would degrade verdicts for legitimate repos (dotfiles,
-		// monorepo cross-links, vendored trees), and opening a FIFO
-		// can block. In-tree symlink targets are walked as regular
-		// files in their own right, so no repo content is lost.
+		if info.Mode()&os.ModeSymlink != 0 {
+			// A symlink is scannable only through its target. An
+			// in-tree target is walked as a regular file in its own
+			// right, and a broken link has no content at all, so
+			// neither loses coverage. A link resolving outside the
+			// walked root references content this scan cannot see;
+			// warn instead of dropping it silently, so surviving
+			// files do not earn a PASS while that content went
+			// unscanned.
+			target, terr := filepath.EvalSymlinks(fpath)
+			if terr == nil && !pathWithinRoot(rootReal, target) {
+				relPath, relErr := filepath.Rel(path, fpath)
+				if relErr != nil {
+					relPath = fpath
+				}
+				relPath = filepath.ToSlash(relPath)
+				coverage = append(coverage, CoverageWarning{
+					Type:     "coverage-incomplete",
+					Severity: "MEDIUM",
+					Check:    "local-symlink",
+					File:     relPath,
+					Message:  fmt.Sprintf("Symlink %s points outside the scanned tree and its target was not scanned", relPath),
+				})
+			}
+			return nil
+		}
+
+		// Only regular files are scannable repo content. Sockets,
+		// FIFOs, and devices have no readable in-repo content of
+		// their own: warning on their open/read failures would
+		// degrade verdicts for legitimate repos, and opening a FIFO
+		// can block.
 		if !info.Mode().IsRegular() {
 			return nil
 		}
@@ -429,6 +465,16 @@ func indexArchiveEntries(entries []archiveEntry, subPath string) (map[string][]b
 		files[path] = e.content
 	}
 	return files, scope, nil
+}
+
+// pathWithinRoot reports whether target resolves to a location inside
+// root. Both arguments must be fully resolved (absolute) paths.
+func pathWithinRoot(root, target string) bool {
+	rel, err := filepath.Rel(root, target)
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 // containsNullByte checks if a byte slice contains a null byte (binary indicator).
