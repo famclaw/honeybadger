@@ -217,6 +217,33 @@ func TestIndexArchiveEntries_SubPathMatchesStoredFormWhenStrayVetoesStripping(t 
 	}
 }
 
+func TestIndexArchiveEntries_StoredViewSelectionDoesNotCollideWithWrapperForm(t *testing.T) {
+	// A stored-form selection must never re-key a wrapper-form match onto a
+	// key another entry already occupies: re-keying landed two entries on
+	// one map path, and the collision guard then rejected the whole archive
+	// with a hard error. The selection's view is disambiguated before keying
+	// — when anything matches stored, wrapper-form matches keep their stored
+	// keys — so both entries stay scannable instead of degrading to an error.
+	entries := []archiveEntry{
+		{name: "repo-main/sub/a.txt", content: []byte("plain")},
+		{name: "repo-main/repo-main/sub/a.txt", content: []byte("nested")},
+		{name: ".gitattributes", content: []byte("*.md text")},
+	}
+	files, scope, err := indexArchiveEntries(entries, "repo-main/sub/")
+	if err != nil {
+		t.Fatalf("stored-view selection hard-errored instead of degrading: %v", err)
+	}
+	if scope.selected != 2 {
+		t.Errorf("scope = %+v, want selected=2", scope)
+	}
+	if string(files["repo-main/sub/a.txt"]) != "plain" {
+		t.Errorf("stored-form entry missing or overwritten; keys = %v", keysOf(files))
+	}
+	if string(files["repo-main/repo-main/sub/a.txt"]) != "nested" {
+		t.Errorf("wrapper-form entry lost under stored view; keys = %v", keysOf(files))
+	}
+}
+
 func TestIndexArchiveEntries_SubPathMatchesStoredFormOfStrippedArchive(t *testing.T) {
 	// With stripping in effect the selection may also be written against
 	// the stored layout: the entry is selected and indexed under its

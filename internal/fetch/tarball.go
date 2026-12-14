@@ -494,6 +494,22 @@ func indexArchiveEntries(entries []archiveEntry, subPath string) (map[string][]b
 	scope := archiveScope{entries: len(entries)}
 
 	files := make(map[string][]byte, len(entries))
+	// Disambiguate the selection's view before keying: when any entry
+	// matches the selection in stored form, the selection is written
+	// against the stored layout, and wrapper-form matches keep their
+	// stored keys — re-keying them wrapper-relative could land two
+	// entries on one map path, which the collision guard rejects as a
+	// hard error. The wrapper view (and wrapper-relative keys) applies
+	// only when nothing matches stored.
+	storedView := false
+	if subPath != "" {
+		for _, n := range names {
+			if strings.HasPrefix(n, subPath) {
+				storedView = true
+				break
+			}
+		}
+	}
 	for i, e := range entries {
 		path := strings.TrimPrefix(names[i], root)
 		if path == "" {
@@ -505,19 +521,20 @@ func indexArchiveEntries(entries []archiveEntry, subPath string) (map[string][]b
 			// wrapper-relative candidate (what it would be called with the
 			// wrapper root stripped). Match both so a clean --path sub/
 			// selection still picks its entries when a stray vetoes
-			// stripping, and key an entry under the form that matched:
-			// wrapper-form selections index wrapper-relative keys, so
+			// stripping; with no stored-form match anywhere, a wrapper-form
+			// match is indexed under its wrapper-relative key, so
 			// path-anchored consumers see the view the selection was
-			// written against instead of missing prefixed keys.
+			// written against. Under the stored view, wrapper-form matches
+			// keep their stored keys: re-keying them wrapper-relative could
+			// land two entries on one map path, which the collision guard
+			// rejects as a hard error.
 			stored := names[i]
-			stripped := strings.TrimPrefix(names[i], cand)
-			switch {
-			case strings.HasPrefix(stored, subPath):
-				// Selection written against the stored layout: keep the key.
-			case strings.HasPrefix(stripped, subPath):
-				path = stripped
-			default:
+			stripped := strings.TrimPrefix(stored, cand)
+			if !strings.HasPrefix(stored, subPath) && !strings.HasPrefix(stripped, subPath) {
 				continue
+			}
+			if !storedView && strings.HasPrefix(stripped, subPath) {
+				path = stripped
 			}
 		}
 		// The selection covers this entry even when its content is binary;
