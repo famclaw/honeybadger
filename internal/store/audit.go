@@ -287,17 +287,6 @@ type TrustQuery struct {
 	ExpectedChecks []string
 }
 
-// FindTrustedPass reports the audit record that authorizes reusing a prior
-// PASS for sourceDigest under the queried policy, or nil when no such record
-// exists. A record anchors trust only when it is a complete PASS for the
-// exact same source content and policy: verdict PASS, matching provenance
-// digests and trust decision (including the operator and target ignore-file,
-// tool manifest/baseline, tool-hash and LLM identity digests), a tier that
-// covers the checks this invocation would run, no failed check,
-// and every expected check present and completed. A missing or
-// unreadable audit file yields (nil, nil)/(nil, err) — never trust — so the
-// caller falls through to a full scan. Malformed and over-long lines are
-// skipped: they cannot anchor trust.
 // maxAuditLineBytes caps how large a single audit record line
 // FindTrustedPass will parse. WriteAudit has no size limit — records carry
 // unbounded lists (suppression decisions) — so a legitimately large record
@@ -368,6 +357,26 @@ func (r *auditLineReader) skipOversized() {
 	}
 }
 
+// FindTrustedPass reports the audit record that authorizes reusing a prior
+// PASS for sourceDigest under the queried policy, or nil when no such record
+// exists. A record anchors trust only when it is a complete PASS for the
+// exact same source content and policy: verdict PASS, matching provenance
+// digests and trust decision (including the operator and target ignore-file,
+// tool manifest/baseline, tool-hash and LLM identity digests), a tier that
+// covers the checks this invocation would run, no failed check, and every
+// expected check present and completed.
+//
+// When the offset sidecar index (auditIndexPath) exists and is readable,
+// FindTrustedPass seeks directly to the candidate lines it names for the
+// queried source digest instead of parsing every record in the file. The
+// index is advisory only: every candidate line is decoded and put through
+// the full trust predicate, and a missing, corrupt, or stale index falls
+// back to the full forward scan — so it can at most forgo the fast path,
+// never invent trust.
+//
+// A missing or unreadable audit file yields (nil, nil)/(nil, err) — never
+// trust — so the caller falls through to a full scan. Malformed and
+// over-long lines are skipped: they cannot anchor trust.
 func FindTrustedPass(path string, q TrustQuery) (*AuditRecord, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -377,6 +386,13 @@ func FindTrustedPass(path string, q TrustQuery) (*AuditRecord, error) {
 		return nil, fmt.Errorf("opening audit file: %w", err)
 	}
 	defer f.Close()
+
+	if rec, ok := findTrustedPassIndexed(f, path, q); ok {
+		return rec, nil
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return nil, fmt.Errorf("rewinding audit file: %w", err)
+	}
 
 	lines := &auditLineReader{rd: bufio.NewReader(f)}
 	for {
@@ -397,55 +413,141 @@ func FindTrustedPass(path string, q TrustQuery) (*AuditRecord, error) {
 			// reduces trust, never invents it.
 			continue
 		}
-		if rec.Verdict != "PASS" {
-			continue
+		if trustSatisfied(rec, q) {
+			return rec, nil
 		}
-		if rec.Provenance.SourceDigest != q.SourceDigest ||
-			rec.Provenance.RulesDigest != q.RulesDigest ||
-			rec.Provenance.PolicyTrusted != q.PolicyTrusted ||
-			rec.Provenance.OperatorIgnoreDigest != q.OperatorIgnoreDigest ||
-			rec.Provenance.TargetIgnoreDigest != q.TargetIgnoreDigest ||
-			rec.Provenance.ToolManifestDigest != q.ToolManifestDigest ||
-			rec.Provenance.ToolBaselineDigest != q.ToolBaselineDigest ||
-			rec.Provenance.ToolHashDigest != q.ToolHashDigest ||
-			rec.Provenance.LLMIdentityDigest != q.LLMIdentityDigest ||
-			rec.EffectiveParanoia != q.EffectiveParanoia {
-			continue
-		}
-		// An offline-tier record never ran the network-dependent checks
-		// (e.g. the CVE query under --offline), so it must not authorize
-		// an online invocation that would run them. An online record
-		// proves strictly more and may anchor an offline one.
-		if q.Tier == "online" && rec.Tier != "online" {
-			continue
-		}
-		failed := false
-		for _, status := range rec.Provenance.Checks {
-			if strings.HasPrefix(status, "error:") {
-				failed = true
-				break
-			}
-		}
-		if failed {
-			continue
-		}
-		// Every check this invocation expects must be present and
-		// completed in the record; a missing check means the record was
-		// written under a narrower configuration and cannot anchor trust.
-		complete := true
-		for _, name := range q.ExpectedChecks {
-			status, ok := rec.Provenance.Checks[name]
-			if !ok || strings.HasPrefix(status, "error:") {
-				complete = false
-				break
-			}
-		}
-		if !complete {
-			continue
-		}
-		return rec, nil
 	}
 	return nil, nil
+}
+
+// trustSatisfied reports whether rec is a complete PASS for the exact source
+// content and policy named by q. It is the single trust predicate shared by
+// the indexed fast path and the full forward scan, so a record can never
+// anchor trust through one path but not the other.
+func trustSatisfied(rec *AuditRecord, q TrustQuery) bool {
+	if rec.Verdict != "PASS" {
+		return false
+	}
+	if rec.Provenance.SourceDigest != q.SourceDigest ||
+		rec.Provenance.RulesDigest != q.RulesDigest ||
+		rec.Provenance.PolicyTrusted != q.PolicyTrusted ||
+		rec.Provenance.OperatorIgnoreDigest != q.OperatorIgnoreDigest ||
+		rec.Provenance.TargetIgnoreDigest != q.TargetIgnoreDigest ||
+		rec.Provenance.ToolManifestDigest != q.ToolManifestDigest ||
+		rec.Provenance.ToolBaselineDigest != q.ToolBaselineDigest ||
+		rec.Provenance.ToolHashDigest != q.ToolHashDigest ||
+		rec.Provenance.LLMIdentityDigest != q.LLMIdentityDigest ||
+		rec.EffectiveParanoia != q.EffectiveParanoia {
+		return false
+	}
+	// An offline-tier record never ran the network-dependent checks
+	// (e.g. the CVE query under --offline), so it must not authorize
+	// an online invocation that would run them. An online record
+	// proves strictly more and may anchor an offline one.
+	if q.Tier == "online" && rec.Tier != "online" {
+		return false
+	}
+	for _, status := range rec.Provenance.Checks {
+		if strings.HasPrefix(status, "error:") {
+			return false
+		}
+	}
+	// Every check this invocation expects must be present and
+	// completed in the record; a missing check means the record was
+	// written under a narrower configuration and cannot anchor trust.
+	for _, name := range q.ExpectedChecks {
+		status, ok := rec.Provenance.Checks[name]
+		if !ok || strings.HasPrefix(status, "error:") {
+			return false
+		}
+	}
+	return true
+}
+
+// auditIndexEntry is one line of the offset sidecar index: the byte offset
+// of a PASS record's line in the audit file, plus the source digest that
+// record attests to. It is a locator only — FindTrustedPass decodes and
+// fully re-checks the line it names — so a stale or corrupt entry can at
+// most cost the fast path, never invent trust.
+type auditIndexEntry struct {
+	Offset       int64  `json:"offset"`
+	SourceDigest string `json:"source_digest"`
+}
+
+// auditIndexPath is the sidecar index path for an audit file: the audit
+// path plus ".idx". WriteAudit appends one entry per PASS record; records
+// written before the index existed (or by external tools) simply have no
+// entry, and FindTrustedPass falls back to the full forward scan.
+func auditIndexPath(path string) string {
+	return path + ".idx"
+}
+
+// writeAuditIndex appends one best-effort entry to the offset sidecar
+// index. The index only accelerates FindTrustedPass, so failures are
+// ignored: a missing entry costs the fast path, and the full forward scan
+// remains the completeness fallback.
+func writeAuditIndex(path string, e auditIndexEntry) {
+	f, err := os.OpenFile(auditIndexPath(path), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+	if err != nil {
+		return
+	}
+	if err := json.NewEncoder(f).Encode(e); err != nil {
+		f.Close()
+		return
+	}
+	f.Close()
+}
+
+// findTrustedPassIndexed is the advisory fast path of FindTrustedPass: when
+// the offset sidecar index exists and is readable, it seeks directly to the
+// lines named for the queried source digest instead of parsing every record
+// in the file. Every candidate line is decoded and put through the full
+// trust predicate; a missing, unreadable, corrupt, or stale index yields
+// false so the caller falls back to the full forward scan.
+func findTrustedPassIndexed(f *os.File, path string, q TrustQuery) (*AuditRecord, bool) {
+	idx, err := os.Open(auditIndexPath(path))
+	if err != nil {
+		return nil, false
+	}
+	defer idx.Close()
+
+	entries := &auditLineReader{rd: bufio.NewReader(idx)}
+	for {
+		raw, err := entries.next()
+		if err != nil {
+			return nil, false
+		}
+		line := bytes.TrimSpace(raw)
+		if len(line) == 0 {
+			continue
+		}
+		var e auditIndexEntry
+		if err := json.Unmarshal(line, &e); err != nil {
+			// A corrupt index line cannot locate a record; skipping it
+			// only ever costs the fast path.
+			continue
+		}
+		if e.SourceDigest != q.SourceDigest || e.Offset < 0 {
+			continue
+		}
+		if _, err := f.Seek(e.Offset, io.SeekStart); err != nil {
+			continue
+		}
+		candidate := &auditLineReader{rd: bufio.NewReader(f)}
+		rawLine, err := candidate.next()
+		if err != nil {
+			// The offset is stale (past EOF or unreadable); the record it
+			// named is not there anymore.
+			continue
+		}
+		rec := &AuditRecord{}
+		if err := json.Unmarshal(bytes.TrimSpace(rawLine), rec); err != nil {
+			continue
+		}
+		if trustSatisfied(rec, q) {
+			return rec, true
+		}
+	}
 }
 
 // NewReuseReceipt builds the audit record written when the --installed-sha
@@ -453,28 +555,27 @@ func FindTrustedPass(path string, q TrustQuery) (*AuditRecord, error) {
 // a trusted prior PASS record for the same source and policy, instead of
 // leaving the requested audit file without a line for this run. The receipt
 // carries the same field set as a full-scan record (paranoia, sandbox,
-// finding counts, CVE severity, attestation, LLM usage, rules dir,
-// duration) so consumers filtering or reporting on the audit DB see
-// comparable rows; result-descriptive fields are copied from the trusted
-// prior record, invocation-descriptive fields describe this run. Checks
-// stays {"audit_reuse":"ok"} so the receipt cannot impersonate a full scan
-// for a later invocation's expected-check query.
+// rules dir, duration) so consumers filtering or reporting on the audit DB
+// see comparable rows; invocation-descriptive fields describe this run.
+// Result-descriptive fields (finding counts, CVE count and max severity,
+// attestation, LLM usage) are zeroed: the reuse run produced no findings of
+// its own, and copying the prior record's results would make consumers
+// aggregating over the audit DB double-count the same content once per
+// reuse. The audit_reused flag and the provenance block identify the row as
+// a reuse receipt. Checks stays {"audit_reuse":"ok"} so the receipt cannot
+// impersonate a full scan for a later invocation's expected-check query.
 func NewReuseReceipt(trusted *AuditRecord, sourceDigest, rulesDigest, rulesDir, effectiveParanoia, paranoia, tier, sandbox, operatorIgnoreDigest, targetIgnoreDigest, toolManifestDigest, toolBaselineDigest, toolHashDigest, llmIdentityDigest string, policyTrusted bool, scannedAt string, durationMS int64) *AuditRecord {
-	findingCounts := trusted.FindingCounts
-	if findingCounts == nil {
-		findingCounts = map[string]int{}
-	}
 	return &AuditRecord{
 		Type:              "result",
 		Verdict:           "PASS",
 		Reasoning:         fmt.Sprintf("Installed content matches a previously audited PASS (record scanned at %s) under the same policy", trusted.ScannedAt),
 		KeyFinding:        trusted.KeyFinding,
-		FindingCounts:     findingCounts,
-		CVECount:          trusted.CVECount,
-		CVEMaxSeverity:    cveMaxSev(trusted.CVEMaxSeverity),
-		Attested:          trusted.Attested,
+		FindingCounts:     map[string]int{},
+		CVECount:          0,
+		CVEMaxSeverity:    cveMaxSev(""),
+		Attested:          false,
 		LLMModel:          trusted.LLMModel,
-		LLMUsed:           trusted.LLMUsed,
+		LLMUsed:           false,
 		Paranoia:          paranoia,
 		EffectiveParanoia: effectiveParanoia,
 		Tier:              tier,
@@ -500,6 +601,10 @@ func NewReuseReceipt(trusted *AuditRecord, sourceDigest, rulesDigest, rulesDir, 
 
 // WriteAudit appends a JSON line to the audit file at path.
 // This is a lightweight approach compatible with future SQLite integration.
+// For PASS AuditRecords it also appends a best-effort entry to the offset
+// sidecar index (writeAuditIndex) so FindTrustedPass can seek directly to
+// candidate records instead of parsing the whole file; index failures never
+// fail the write, because a missing entry only costs the fast path.
 func WriteAudit(path string, result any) (retErr error) {
 	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
 	if err != nil {
@@ -510,11 +615,22 @@ func WriteAudit(path string, result any) (retErr error) {
 			retErr = fmt.Errorf("closing audit file: %w", cerr)
 		}
 	}()
+	// With O_APPEND the write lands at the end of the file, so the size
+	// before encoding is the offset of the new line — the locator the
+	// index needs. Concurrent writers can capture the same offset; a stale
+	// entry then names another real line, which the full trust predicate
+	// still re-checks, so trust can never be invented from a bad offset.
+	offset, seekErr := f.Seek(0, io.SeekEnd)
 	if err := json.NewEncoder(f).Encode(result); err != nil {
 		return fmt.Errorf("encoding audit record: %w", err)
 	}
 	if err := f.Sync(); err != nil {
 		return fmt.Errorf("syncing audit file: %w", err)
+	}
+	if seekErr == nil {
+		if rec, ok := result.(*AuditRecord); ok && rec.Verdict == "PASS" {
+			writeAuditIndex(path, auditIndexEntry{Offset: offset, SourceDigest: rec.Provenance.SourceDigest})
+		}
 	}
 	return nil
 }

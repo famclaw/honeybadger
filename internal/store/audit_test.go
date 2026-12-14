@@ -737,6 +737,160 @@ func TestFindTrustedPass_SkipsOverlongLines(t *testing.T) {
 	}
 }
 
+// TestWriteAuditIndexesPassRecords pins the offset sidecar index contract:
+// every PASS AuditRecord written through WriteAudit gets one index entry
+// whose offset locates that record's line in the audit file, while FAIL
+// records and non-record payloads get none. The fast path must return the
+// record at the indexed offset.
+func TestWriteAuditIndexesPassRecords(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+
+	passRecordWith(t, path, "src-digest-1", "rules-digest", "family", false, map[string]string{"secrets": "ok"})
+	passRecordWith(t, path, "src-digest-2", "rules-digest", "family", false, map[string]string{"secrets": "ok"})
+	failed := NewAuditRecord(
+		"FAIL", "secret found", "", nil,
+		0, "", false, "", false,
+		"family", "family", "offline", "none",
+		"2026-01-01T00:00:00Z", 42,
+		"src-digest-1", "rules-digest", "", "", "", "", "", "", "", false,
+		0, nil, nil, nil,
+		map[string]string{"secrets": "ok"},
+	)
+	if err := WriteAudit(path, failed); err != nil {
+		t.Fatalf("WriteAudit: %v", err)
+	}
+	if err := WriteAudit(path, map[string]any{"type": "result"}); err != nil {
+		t.Fatalf("WriteAudit map: %v", err)
+	}
+
+	idxData, err := os.ReadFile(auditIndexPath(path))
+	if err != nil {
+		t.Fatalf("reading sidecar index: %v", err)
+	}
+	entries := splitNonEmpty(string(idxData))
+	if len(entries) != 2 {
+		t.Fatalf("index has %d entries, want 2 (only PASS AuditRecords are indexed): %q", len(entries), string(idxData))
+	}
+	var e1, e2 auditIndexEntry
+	if err := json.Unmarshal([]byte(entries[0]), &e1); err != nil {
+		t.Fatalf("unmarshaling index entry 1: %v", err)
+	}
+	if err := json.Unmarshal([]byte(entries[1]), &e2); err != nil {
+		t.Fatalf("unmarshaling index entry 2: %v", err)
+	}
+	if e1.Offset != 0 || e1.SourceDigest != "src-digest-1" {
+		t.Errorf("index entry 1 = %+v, want {Offset:0, SourceDigest:src-digest-1}", e1)
+	}
+
+	// The second entry's offset must be the byte length of the first line
+	// including its newline — the position of the second record's line.
+	auditData, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := splitLines(string(auditData))
+	if len(lines) < 2 {
+		t.Fatalf("audit file has %d lines, want at least 2", len(lines))
+	}
+	secondOffset := int64(len(lines[0]) + 1)
+	if e2.Offset != secondOffset || e2.SourceDigest != "src-digest-2" {
+		t.Errorf("index entry 2 = %+v, want {Offset:%d, SourceDigest:src-digest-2}", e2, secondOffset)
+	}
+
+	// The fast path must locate the second record at its indexed offset.
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	rec, ok := findTrustedPassIndexed(f, path, TrustQuery{SourceDigest: "src-digest-2", RulesDigest: "rules-digest", EffectiveParanoia: "family"})
+	if !ok || rec == nil {
+		t.Fatalf("findTrustedPassIndexed = (%+v, %v), want the second PASS record", rec, ok)
+	}
+	if rec.Provenance.SourceDigest != "src-digest-2" {
+		t.Errorf("fast path returned record for %q, want src-digest-2", rec.Provenance.SourceDigest)
+	}
+}
+
+// TestFindTrustedPass_IndexIsAdvisory pins the safety contract of the offset
+// sidecar index: it may only ever accelerate FindTrustedPass. A missing,
+// corrupt, or stale index falls back to the full forward scan, and a forged
+// entry naming a line that fails the trust predicate never anchors trust.
+func TestFindTrustedPass_IndexIsAdvisory(t *testing.T) {
+	q := TrustQuery{SourceDigest: "src-digest", RulesDigest: "rules-digest", EffectiveParanoia: "family"}
+
+	seeded := func(t *testing.T) string {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "audit.jsonl")
+		passRecordWith(t, path, "src-digest", "rules-digest", "family", false, map[string]string{"secrets": "ok"})
+		return path
+	}
+	wantHit := func(t *testing.T, path string) {
+		t.Helper()
+		rec, err := FindTrustedPass(path, q)
+		if err != nil {
+			t.Fatalf("FindTrustedPass: %v", err)
+		}
+		if rec == nil {
+			t.Fatal("FindTrustedPass = nil, want the trusted PASS record")
+		}
+	}
+
+	t.Run("valid index anchors trust", func(t *testing.T) {
+		wantHit(t, seeded(t))
+	})
+	t.Run("missing index falls back to the full scan", func(t *testing.T) {
+		path := seeded(t)
+		if err := os.Remove(auditIndexPath(path)); err != nil {
+			t.Fatal(err)
+		}
+		wantHit(t, path)
+	})
+	t.Run("corrupt index falls back to the full scan", func(t *testing.T) {
+		path := seeded(t)
+		if err := os.WriteFile(auditIndexPath(path), []byte("not json\n{{{\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		wantHit(t, path)
+	})
+	t.Run("stale offsets fall back to the full scan", func(t *testing.T) {
+		path := seeded(t)
+		stale := `{"offset":999999,"source_digest":"src-digest"}` + "\n" +
+			`{"offset":-1,"source_digest":"src-digest"}` + "\n" +
+			`{"offset":0,"source_digest":"other-digest"}` + "\n"
+		if err := os.WriteFile(auditIndexPath(path), []byte(stale), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		wantHit(t, path)
+	})
+	t.Run("forged entry naming a FAIL record never anchors trust", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "audit.jsonl")
+		failed := NewAuditRecord(
+			"FAIL", "secret found", "", nil,
+			0, "", false, "", false,
+			"family", "family", "offline", "none",
+			"2026-01-01T00:00:00Z", 42,
+			"src-digest", "rules-digest", "", "", "", "", "", "", "", false,
+			0, nil, nil, nil,
+			map[string]string{"secrets": "ok"},
+		)
+		if err := WriteAudit(path, failed); err != nil {
+			t.Fatalf("WriteAudit: %v", err)
+		}
+		forged := `{"offset":0,"source_digest":"src-digest"}` + "\n"
+		if err := os.WriteFile(auditIndexPath(path), []byte(forged), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		rec, err := FindTrustedPass(path, q)
+		if err != nil {
+			t.Fatalf("FindTrustedPass: %v", err)
+		}
+		if rec != nil {
+			t.Fatalf("FindTrustedPass anchored trust via forged index entry: %+v", rec)
+		}
+	})
+}
+
 func writeFileLines(path string, lines ...string) error {
 	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
 	if err != nil {
@@ -787,16 +941,23 @@ func TestNewReuseReceipt(t *testing.T) {
 	if rec.DurationMS != 17 {
 		t.Errorf("reuse receipt duration_ms = %d, want 17", rec.DurationMS)
 	}
-	// Result-descriptive fields must be copied from the trusted prior
-	// record so the receipt stands in for the scan it reuses.
-	if rec.FindingCounts == nil || rec.FindingCounts["high"] != 2 {
-		t.Errorf("reuse receipt finding_counts = %v, want {high:2}", rec.FindingCounts)
+	// Result-descriptive fields must be zeroed: the reuse run produced no
+	// findings of its own, and copying the prior record's results would
+	// make consumers aggregating over the audit DB double-count the same
+	// content once per reuse.
+	if rec.FindingCounts == nil || len(rec.FindingCounts) != 0 {
+		t.Errorf("reuse receipt finding_counts = %v, want empty non-nil map", rec.FindingCounts)
 	}
-	if rec.CVECount != 3 || rec.CVEMaxSeverity != "high" {
-		t.Errorf("reuse receipt CVE fields = (%d, %q), want (3, high)", rec.CVECount, rec.CVEMaxSeverity)
+	if rec.CVECount != 0 || rec.CVEMaxSeverity != "none" {
+		t.Errorf("reuse receipt CVE fields = (%d, %q), want (0, none)", rec.CVECount, rec.CVEMaxSeverity)
 	}
-	if rec.KeyFinding != "prior key finding" || !rec.Attested || rec.LLMModel != "llm-x" || !rec.LLMUsed {
-		t.Errorf("reuse receipt did not copy result fields from prior record: %+v", rec)
+	if rec.Attested || rec.LLMUsed {
+		t.Errorf("reuse receipt copied attestation/LLM usage from prior record: %+v", rec)
+	}
+	// The prior record's key finding and LLM model name are carried over as
+	// provenance context, not aggregated results.
+	if rec.KeyFinding != "prior key finding" || rec.LLMModel != "llm-x" {
+		t.Errorf("reuse receipt did not carry prior key finding/LLM model: %+v", rec)
 	}
 	// A prior record with nil finding counts must not produce a receipt
 	// with nil counts.
