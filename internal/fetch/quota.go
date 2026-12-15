@@ -98,15 +98,29 @@ func (q *quotaTracker) markExhausted() {
 	q.mu.Unlock()
 }
 
-// stopped reports whether further API requests are expected to fail: either
-// quota was observed at zero, or exhaustion was already detected.
+// stopped reports whether further API requests are expected to fail:
+// exhaustion was already detected by an actual 403, or the observed remaining
+// is zero with a reset too far out — or unknown — to wait for. A near reset
+// does not stop the forecast: githubAPI sleeps, retries, and the fetch can
+// complete. GitHub reports remaining:0 on the last successful request of a
+// window, so stopping unconditionally would abort scans whose quota returns
+// moments later.
 func (q *quotaTracker) stopped() bool {
 	if q == nil {
 		return false
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	return q.exhausted || (q.known && q.remaining <= 0)
+	if q.exhausted {
+		return true
+	}
+	if !q.known || q.remaining > 0 {
+		return false
+	}
+	if q.resetAt.IsZero() {
+		return true
+	}
+	return time.Until(q.resetAt) > maxRateLimitWait
 }
 
 // snapshot returns the observed quota state for reporting. known is false

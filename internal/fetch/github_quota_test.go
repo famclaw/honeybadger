@@ -31,16 +31,17 @@ func testBlobSHA(content []byte) string {
 // until successesRemaining is exhausted, then return 403 rate-limited with a
 // reset time far in the future (beyond maxRateLimitWait).
 type quotaTestServer struct {
-	mu                 sync.Mutex
-	successesRemaining int
-	contentReqs        atomic.Int32
-	treePaths          []string
-	resetAt            int64
-	sha                string
-	metadataExhausted  bool
-	treeOmitsSHA       bool
-	searchExhausted    bool
-	treeExhausted      bool
+	mu                     sync.Mutex
+	successesRemaining     int
+	contentReqs            atomic.Int32
+	treePaths              []string
+	resetAt                int64
+	sha                    string
+	metadataExhausted      bool
+	treeOmitsSHA           bool
+	searchExhausted        bool
+	treeExhausted          bool
+	zeroRemainingNearReset bool
 }
 
 func (s *quotaTestServer) setSHA(sha string) {
@@ -119,6 +120,15 @@ func (s *quotaTestServer) handler() http.Handler {
 			w.WriteHeader(http.StatusForbidden)
 			w.Write([]byte(`{"message":"API rate limit exceeded"}`))
 			return
+		}
+		s.mu.Lock()
+		zeroNear := s.zeroRemainingNearReset
+		s.mu.Unlock()
+		if zeroNear {
+			// GitHub returns remaining:0 on the last successful request of a
+			// window; a near reset means the next request can wait it out.
+			w.Header().Set("X-RateLimit-Remaining", "0")
+			w.Header().Set("X-RateLimit-Reset", fmt.Sprintf("%d", time.Now().Add(30*time.Second).Unix()))
 		}
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]interface{}{"content": b64, "encoding": "base64"})
@@ -690,5 +700,70 @@ func TestGitHubZeroFileRunDoesNotWipeResumeCache(t *testing.T) {
 	}
 	if _, err := loadCachedFile(cacheDir, "test-owner", "test-repo", "oldsha999", "a.go"); err != nil {
 		t.Errorf("zero-file run wiped the resume cache for other commits: %v", err)
+	}
+}
+
+// TestQuotaForecastOnlyStopsForFarReset verifies the forecast semantics:
+// remaining=0 only predicts a stop when the reset is beyond
+// maxRateLimitWait or unknown. A near reset must not stop, because
+// githubAPI sleeps, retries, and the fetch can complete.
+func TestQuotaForecastOnlyStopsForFarReset(t *testing.T) {
+	headers := func(remaining string, reset *time.Time) http.Header {
+		h := http.Header{}
+		if remaining != "" {
+			h.Set("X-RateLimit-Remaining", remaining)
+		}
+		if reset != nil {
+			h.Set("X-RateLimit-Reset", fmt.Sprintf("%d", reset.Unix()))
+		}
+		return h
+	}
+	near := time.Now().Add(30 * time.Second)
+	far := time.Now().Add(59 * time.Minute)
+
+	tests := []struct {
+		name        string
+		observe     http.Header
+		wantStopped bool
+	}{
+		{name: "near reset does not stop", observe: headers("0", &near), wantStopped: false},
+		{name: "far reset stops", observe: headers("0", &far), wantStopped: true},
+		{name: "unknown reset stops", observe: headers("0", nil), wantStopped: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			q := &quotaTracker{}
+			q.observe(tt.observe)
+			if got := q.stopped(); got != tt.wantStopped {
+				t.Errorf("stopped() = %v, want %v", got, tt.wantStopped)
+			}
+		})
+	}
+
+	marked := &quotaTracker{}
+	marked.markExhausted()
+	if !marked.stopped() {
+		t.Error("exhausted flag must forecast a stop")
+	}
+}
+
+// TestGitHubNearResetSuccessDoesNotAbortScan verifies a successful response
+// reporting remaining:0 with a reset moments away does not abort the
+// per-file loop: the scan completes with no quota warning.
+func TestGitHubNearResetSuccessDoesNotAbortScan(t *testing.T) {
+	srv, s := newQuotaTestServer(t, 100)
+	s.mu.Lock()
+	s.zeroRemainingNearReset = true
+	s.mu.Unlock()
+
+	repo, err := (&GitHubFetcher{BaseURL: srv.URL}).Fetch(context.Background(), "https://github.com/test-owner/test-repo", FetchOptions{})
+	if err != nil {
+		t.Fatalf("Fetch failed: %v", err)
+	}
+	if len(repo.Files) != 8 {
+		t.Errorf("fetched %d files, want 8 (near-reset abort?)", len(repo.Files))
+	}
+	if strings.Contains(allWarningsText(repo), "quota") {
+		t.Errorf("near-reset success should not report quota exhaustion:\n%s", allWarningsText(repo))
 	}
 }
