@@ -52,6 +52,7 @@ func main() {
 	toolBaseline := flag.String("tool-baseline", "", "path to approved MCP tools/list JSON for rug-pull diffing")
 	ignoreFile := flag.String("ignore-file", "", "path to operator-supplied .honeybadgerignore policy")
 	trustTargetIgnore := flag.Bool("trust-target-ignore", false, "trust target-authored .honeybadgerignore (default: false)")
+	noCache := flag.Bool("no-cache", false, "disable the commit-pinned resume cache (fetched files are not persisted to disk)")
 	// --mcp-server and --version are handled before flag.Parse (see below)
 
 	// Extract subcommand before parsing flags.
@@ -161,6 +162,7 @@ func main() {
 		ToolBaseline:      *toolBaseline,
 		IgnoreFile:        *ignoreFile,
 		TrustTargetIgnore: *trustTargetIgnore,
+		NoCache:           *noCache,
 	}
 	exitCode, err := run(cfg)
 	if err != nil {
@@ -193,6 +195,18 @@ type runConfig struct {
 	ToolBaseline      string
 	IgnoreFile        string
 	TrustTargetIgnore bool
+	NoCache           bool
+}
+
+// resolveCacheDir returns the resume-cache directory: empty when caching is
+// disabled (--no-cache on the CLI, no_cache over MCP), otherwise the location
+// from fetch.DefaultCacheDir, where a set-but-empty HONEYBADGER_CACHE_DIR is
+// also an explicit opt-out.
+func resolveCacheDir(disabled bool) string {
+	if disabled {
+		return ""
+	}
+	return fetch.DefaultCacheDir()
 }
 
 func run(cfg runConfig) (int, error) {
@@ -286,10 +300,24 @@ func run(cfg runConfig) (int, error) {
 		sf.Reader = os.Stdin
 	}
 
+	// Commit-pinned resume cache: a quota-exhausted rerun continues from
+	// already-fetched files instead of starting over. --no-cache or an empty
+	// HONEYBADGER_CACHE_DIR disables persistence entirely; a non-empty
+	// HONEYBADGER_CACHE_DIR relocates it.
+	cacheDir := resolveCacheDir(cfg.NoCache)
 	fetchOpts := fetch.FetchOptions{
 		GithubToken: cfg.GithubToken,
 		GitlabToken: cfg.GitlabToken,
 		SubPath:     cfg.SubPath,
+		CacheDir:    cacheDir,
+	}
+
+	// Surface the GitHub auth mode (never the token) so an unauthenticated
+	// 60-req/h quota is visible before a large repo exhausts it mid-scan.
+	if _, ok := fetcher.(*fetch.GitHubFetcher); ok {
+		if err := emitter.Emit(engine.NewProgressEvent("fetch", fetch.AuthModeNote(cfg.GithubToken != ""))); err != nil {
+			fmt.Fprintf(os.Stderr, "warning: failed to write progress: %v\n", err)
+		}
 	}
 
 	// Emit fetch progress only after routing and the offline guard have

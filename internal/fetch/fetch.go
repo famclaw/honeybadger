@@ -56,6 +56,10 @@ type FetchOptions struct {
 	GithubToken string
 	GitlabToken string
 	SubPath     string // subdirectory within repo (for monorepos)
+	// CacheDir enables commit-pinned resume for the GitHub fetcher: fetched
+	// files are cached under this directory and a rerun at the same commit
+	// skips them instead of re-requesting. Empty disables caching.
+	CacheDir string
 }
 
 // Route selects the appropriate Fetcher based on URL pattern.

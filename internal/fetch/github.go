@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -29,6 +30,29 @@ const defaultMaxFileBytes = 1024 * 1024
 type GitHubFetcher struct {
 	// BaseURL overrides the GitHub API base URL. Defaults to "https://api.github.com".
 	BaseURL string
+
+	// quota tracks the core API rate-limit state observed from response
+	// headers. Initialized on first Fetch; nil-safe (treated as unknown
+	// quota). Search endpoints have a separate bucket tracked in searchQuota.
+	quota       *quotaTracker
+	searchQuota *quotaTracker
+}
+
+// quotaFor returns the rate-limit tracker for an API path. GitHub enforces
+// separate buckets per endpoint class: /search/* has its own (30 req/min)
+// limit, and its headers must never pollute the core tracker that forecasts
+// file-fetch requests.
+func (g *GitHubFetcher) quotaFor(path string) *quotaTracker {
+	if strings.HasPrefix(path, "/search/") {
+		if g.searchQuota == nil {
+			g.searchQuota = &quotaTracker{}
+		}
+		return g.searchQuota
+	}
+	if g.quota == nil {
+		g.quota = &quotaTracker{}
+	}
+	return g.quota
 }
 
 func (g *GitHubFetcher) baseURL() string {
@@ -46,10 +70,32 @@ func (g *GitHubFetcher) Fetch(ctx context.Context, url string, opts FetchOptions
 	}
 
 	token := opts.GithubToken
+	if g.quota == nil {
+		g.quota = &quotaTracker{}
+	}
+	cacheDir := opts.CacheDir
 
 	// 1. Repo metadata
 	repoData, err := g.fetchRepoMetadata(ctx, owner, repoName, token)
 	if err != nil {
+		if errors.Is(err, errQuotaExhausted) {
+			// Honest partial state: nothing could be fetched, but the scan
+			// reports coverage-incomplete instead of burning more requests.
+			return &Repo{
+				URL:       url,
+				Owner:     owner,
+				Name:      repoName,
+				Platform:  "github",
+				Files:     make(map[string][]byte),
+				FetchedAt: time.Now(),
+				CoverageWarnings: []CoverageWarning{{
+					Type:     "coverage-incomplete",
+					Severity: "HIGH",
+					Check:    "github-quota",
+					Message:  fmt.Sprintf("GitHub API quota exhausted before repo metadata could be fetched; nothing was scanned and repository metadata and health signals are unavailable — zero-valued age, staleness, contributor and risk-issue fields are unknown, not observed values. %s", g.quotaResumeHint()),
+				}},
+			}, nil
+		}
 		return nil, fmt.Errorf("github: fetching repo metadata: %w", err)
 	}
 
@@ -98,9 +144,18 @@ func (g *GitHubFetcher) Fetch(ctx context.Context, url string, opts FetchOptions
 		})
 	}
 
-	treePaths, err := g.fetchTree(ctx, owner, repoName, ref, token, repo)
+	treeEntries, err := g.fetchTree(ctx, owner, repoName, ref, token, repo)
 	if err != nil {
-		return nil, fmt.Errorf("github: fetching file tree: %w", err)
+		if !errors.Is(err, errQuotaExhausted) {
+			return nil, fmt.Errorf("github: fetching file tree: %w", err)
+		}
+		repo.CoverageWarnings = append(repo.CoverageWarnings, CoverageWarning{
+			Type:     "coverage-incomplete",
+			Severity: "HIGH",
+			Check:    "github-quota",
+			Message:  fmt.Sprintf("GitHub API quota exhausted before the file tree could be listed; nothing was scanned. %s", g.quotaResumeHint()),
+		})
+		treeEntries = nil
 	}
 
 	// 3. File contents
@@ -110,15 +165,15 @@ func (g *GitHubFetcher) Fetch(ctx context.Context, url string, opts FetchOptions
 	// Enumerate the scannable candidates (non-binary, subpath-filtered) first so
 	// we can cap the number of per-file downloads; a huge tree must not trigger
 	// unbounded content API calls.
-	candidates := make([]string, 0, len(treePaths))
-	for _, path := range treePaths {
-		if isBinaryExtension(path) {
+	candidates := make([]treeEntry, 0, len(treeEntries))
+	for _, entry := range treeEntries {
+		if isBinaryExtension(entry.path) {
 			continue
 		}
-		if opts.SubPath != "" && !strings.HasPrefix(path, opts.SubPath) {
+		if opts.SubPath != "" && !strings.HasPrefix(entry.path, opts.SubPath) {
 			continue
 		}
-		candidates = append(candidates, path)
+		candidates = append(candidates, entry)
 	}
 	maxFiles := maxFileCount()
 	if len(candidates) > maxFiles {
@@ -131,12 +186,76 @@ func (g *GitHubFetcher) Fetch(ctx context.Context, url string, opts FetchOptions
 		candidates = candidates[:maxFiles]
 	}
 
-	for _, path := range candidates {
-		if strings.ToUpper(filepath.Base(path)) == "SECURITY.MD" {
-			hasSecurityMD = true
+	// Commit-pinned resume: when a cache directory is configured and the
+	// content is pinned to an immutable commit SHA, files already fetched in
+	// an earlier run are served from cache instead of re-issuing API requests.
+	cacheEnabled := cacheDir != "" && sha != ""
+	if cacheEnabled {
+		// Enforce retention up front so entries for abandoned repos do not
+		// persist indefinitely; expired entries are also rejected lazily on
+		// load.
+		pruneExpiredCache(cacheDir)
+	} else {
+		// An opted-out run (--no-cache) still enforces retention on the
+		// cache directory: entries from earlier caching runs — repository
+		// source that may contain text the secrets scanner flags — would
+		// otherwise persist with no code path that ever removes them. The
+		// sweep only deletes entries older than the retention TTL, so it
+		// never touches a concurrent run's fresh data. An explicit
+		// HONEYBADGER_CACHE_DIR="" opt-out resolves to no directory and
+		// skips the sweep.
+		sweepDir := cacheDir
+		if sweepDir == "" {
+			sweepDir = DefaultCacheDir()
+		}
+		if sweepDir != "" {
+			pruneExpiredCache(sweepDir)
+		}
+	}
+
+	quotaStop := false
+	// Track newly fetched and cache-served files separately: the
+	// quota-stop message must not claim cache-served entries as fetches.
+	var fetchedNew, servedCached int
+	for _, cand := range candidates {
+		path := cand.path
+		if cacheEnabled {
+			if cached, err := loadCachedFile(cacheDir, owner, repoName, sha, path); err == nil {
+				// Fail-closed cache trust: a hit is used only when it matches
+				// the git blob SHA the tree reports for this commit. A missing
+				// SHA or a mismatch means the entry cannot be verified
+				// (corrupted, pre-seeded, or an API that omitted the SHA):
+				// drop it and re-fetch so sanitized content is never scanned
+				// as clean.
+				if cand.sha != "" && gitBlobSHA(cached) == cand.sha {
+					repo.Files[path] = cached
+					servedCached++
+					if isSecurityMDPath(path) {
+						hasSecurityMD = true
+					}
+					continue
+				}
+				os.Remove(cachedFilePath(cacheDir, owner, repoName, sha, path))
+			}
+		}
+		// Forecast: skip requests that quota headers say will fail, but keep
+		// iterating so resume-cache hits behind this candidate are still
+		// served. Breaking here would strand cached files after the break
+		// point — exactly when resume matters most (rerun under exhaustion
+		// with a shifted candidate list).
+		if g.quota.stopped() {
+			quotaStop = true
+			continue
 		}
 		content, err := g.fetchFileContent(ctx, owner, repoName, path, ref, token)
 		if err != nil {
+			// Quota exhaustion stops new requests, not the loop: keep
+			// iterating so cache hits behind this candidate are served
+			// without issuing doomed requests.
+			if errors.Is(err, errQuotaExhausted) || g.quota.stopped() {
+				quotaStop = true
+				continue
+			}
 			// A file present in the tree but not fetchable means the scan is
 			// coverage-incomplete. Report it rather than dropping it silently.
 			if isOversizedErr(err, maxBytes) {
@@ -169,11 +288,70 @@ func (g *GitHubFetcher) Fetch(ctx context.Context, url string, opts FetchOptions
 			continue
 		}
 		repo.Files[path] = content
+		fetchedNew++
+		// The SECURITY.MD signal is tied to content actually obtained: a
+		// quota stop, fetch failure, or size-cap rejection must not report
+		// the file as present when it was never read.
+		if isSecurityMDPath(path) {
+			hasSecurityMD = true
+		}
+		if cacheEnabled {
+			if err := storeCachedFile(cacheDir, owner, repoName, sha, path, content); err != nil {
+				repo.CoverageWarnings = append(repo.CoverageWarnings, CoverageWarning{
+					Type:     "coverage-incomplete",
+					Severity: "MEDIUM",
+					Check:    "github-cache",
+					File:     path,
+					Message:  fmt.Sprintf("File %s was scanned but could not be written to the resume cache: %v", path, err),
+				})
+			}
+		}
 	}
 
-	// 4. Health signals
-	contributors := g.fetchContributorsCount(ctx, owner, repoName, token)
-	riskIssues := g.fetchRiskIssues(ctx, owner, repoName, token)
+	if quotaStop {
+		g.quota.markExhausted()
+		msg := fmt.Sprintf("GitHub API quota exhausted after fetching %d of %d files", fetchedNew, len(candidates))
+		if servedCached > 0 {
+			msg += fmt.Sprintf("; %d more files were served from the resume cache without API requests", servedCached)
+		}
+		msg += "; scan is coverage-incomplete."
+		msg += " " + g.quotaResumeHint()
+		if sha != "" {
+			msg += fmt.Sprintf(" Content is pinned to commit %s; a rerun continues from it instead of restarting.", sha)
+		}
+		if cacheEnabled {
+			msg += fmt.Sprintf(" %d files are cached at %s and will be skipped on rerun.", len(repo.Files), cacheDir)
+		}
+		repo.CoverageWarnings = append(repo.CoverageWarnings, CoverageWarning{
+			Type:     "coverage-incomplete",
+			Severity: "HIGH",
+			Check:    "github-quota",
+			Message:  msg,
+		})
+	} else if cacheEnabled && len(repo.Files) > 0 {
+		// Complete fetch at this commit: bound the cache to it. A run that
+		// produced no content (e.g. a quota-exhausted tree listing) must not
+		// wipe other commits' resumable entries.
+		pruneStaleCache(cacheDir, owner, repoName, sha)
+	}
+
+	// 4. Health signals (skipped once quota is exhausted — they would fail too)
+	var contributors int
+	var riskIssues []string
+	if !g.quota.stopped() {
+		contributors = g.fetchContributorsCount(ctx, owner, repoName, token)
+		riskIssues = g.fetchRiskIssues(ctx, owner, repoName, token)
+	} else {
+		// Mark the skipped signals explicitly: zero contributors and no risk
+		// issues mean "unknown", not "observed zero", and reports must not
+		// read them as evidence about the repo.
+		repo.CoverageWarnings = append(repo.CoverageWarnings, CoverageWarning{
+			Type:     "coverage-incomplete",
+			Severity: "MEDIUM",
+			Check:    "github-health",
+			Message:  "Health signals (contributor count, risk-issue search) were skipped because the GitHub API quota is exhausted; Contributors and IssuesMentioningRisk are unknown, not observed zeros",
+		})
+	}
 
 	now := time.Now()
 	ageDays := int(now.Sub(createdAt).Hours() / 24)
@@ -191,6 +369,15 @@ func (g *GitHubFetcher) Fetch(ctx context.Context, url string, opts FetchOptions
 	repo.FetchedAt = now
 
 	return repo, nil
+}
+
+// quotaResumeHint returns a short, token-free explanation of how to proceed
+// after quota exhaustion. It never embeds the token or response bodies.
+func (g *GitHubFetcher) quotaResumeHint() string {
+	if _, resetAt, known := g.quota.snapshot(); known && !resetAt.IsZero() {
+		return fmt.Sprintf("Quota resets at %s; rerun the same scan after that to resume.", resetAt.UTC().Format(time.RFC3339))
+	}
+	return "Rerun the same scan after the quota resets to resume."
 }
 
 // fetchRepoMetadata retrieves repository metadata from GET /repos/{owner}/{repo}.
@@ -227,9 +414,17 @@ func (g *GitHubFetcher) resolveCommitSHA(ctx context.Context, owner, repo, branc
 	return data.SHA, nil
 }
 
+// treeEntry is one blob from the recursive tree response. SHA is the git
+// object SHA-1 of the blob content at this ref, used to verify resume cache
+// entries; it is empty only when the API omits it.
+type treeEntry struct {
+	path string
+	sha  string
+}
+
 // fetchTree retrieves the recursive file tree for a ref (commit SHA or branch).
 // Sets treeTruncated on the repo if the GitHub API truncated the tree response.
-func (g *GitHubFetcher) fetchTree(ctx context.Context, owner, repoName, ref, token string, repo *Repo) ([]string, error) {
+func (g *GitHubFetcher) fetchTree(ctx context.Context, owner, repoName, ref, token string, repo *Repo) ([]treeEntry, error) {
 	path := fmt.Sprintf("/repos/%s/%s/git/trees/%s?recursive=1", owner, repoName, ref)
 	body, _, err := g.githubAPI(ctx, path, token)
 	if err != nil {
@@ -240,6 +435,7 @@ func (g *GitHubFetcher) fetchTree(ctx context.Context, owner, repoName, ref, tok
 		Tree      []struct {
 			Path string `json:"path"`
 			Type string `json:"type"`
+			SHA  string `json:"sha"`
 		} `json:"tree"`
 	}
 	if err := json.Unmarshal(body, &data); err != nil {
@@ -253,13 +449,13 @@ func (g *GitHubFetcher) fetchTree(ctx context.Context, owner, repoName, ref, tok
 			Message:  fmt.Sprintf("GitHub tree API returned truncated: true — %s is too large to enumerate fully; some files were not scanned", repo.Name),
 		})
 	}
-	var paths []string
+	var entries []treeEntry
 	for _, entry := range data.Tree {
 		if entry.Type == "blob" {
-			paths = append(paths, entry.Path)
+			entries = append(entries, treeEntry{path: entry.Path, sha: entry.SHA})
 		}
 	}
-	return paths, nil
+	return entries, nil
 }
 
 // fetchFileContent retrieves a single file's content via the contents API,
@@ -414,6 +610,11 @@ func (g *GitHubFetcher) githubAPI(ctx context.Context, path, token string) ([]by
 			return nil, nil, fmt.Errorf("reading response from %s: %w", path, err)
 		}
 
+		// Track quota from response headers on every response (success or
+		// error) so the caller can forecast and stop before doomed requests.
+		// Each endpoint class records into its own bucket tracker.
+		g.quotaFor(path).observe(resp.Header)
+
 		// Handle rate limiting
 		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusForbidden {
 			remaining := resp.Header.Get("X-RateLimit-Remaining")
@@ -424,7 +625,10 @@ func (g *GitHubFetcher) githubAPI(ctx context.Context, path, token string) ([]by
 					resetTime := time.Unix(resetUnix, 0)
 					waitDur := time.Until(resetTime)
 					if waitDur > maxRateLimitWait {
-						return nil, nil, fmt.Errorf("API %s: rate limit reset in %v exceeds max wait of %v", path, waitDur, maxRateLimitWait)
+						// Reset is too far out: report exhaustion instead of
+						// burning a request per remaining file.
+						g.quotaFor(path).markExhausted()
+						return nil, nil, &QuotaExhaustedError{Path: path, ResetAt: resetTime, Remaining: 0}
 					}
 					if waitDur > 0 {
 						select {
@@ -496,6 +700,12 @@ func parseGitHubURL(url string) (owner, repo string, err error) {
 		return "", "", fmt.Errorf("invalid GitHub URL %q: expected owner/repo", url)
 	}
 	return parts[0], parts[1], nil
+}
+
+// isSecurityMDPath reports whether path names a SECURITY.MD file, matched
+// case-insensitively on the base name.
+func isSecurityMDPath(path string) bool {
+	return strings.ToUpper(filepath.Base(path)) == "SECURITY.MD"
 }
 
 // isBinaryExtension returns true if the file extension suggests a binary file.

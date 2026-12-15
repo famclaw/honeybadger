@@ -105,3 +105,18 @@ func TestAttestedBasis(t *testing.T) {
 		t.Errorf("attestedBasis(false) = %q, want none", got)
 	}
 }
+
+func TestResolveCacheDir(t *testing.T) {
+	custom := t.TempDir()
+	t.Setenv("HONEYBADGER_CACHE_DIR", custom)
+	if got := resolveCacheDir(false); got != custom {
+		t.Errorf("resolveCacheDir(false) = %q, want %q", got, custom)
+	}
+	if got := resolveCacheDir(true); got != "" {
+		t.Errorf("resolveCacheDir(true) = %q, want empty (disabled)", got)
+	}
+	t.Setenv("HONEYBADGER_CACHE_DIR", "")
+	if got := resolveCacheDir(false); got != "" {
+		t.Errorf("set-but-empty HONEYBADGER_CACHE_DIR must disable the cache, got %q", got)
+	}
+}
