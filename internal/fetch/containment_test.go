@@ -611,3 +611,37 @@ func TestDialEachFallsBackAcrossAddresses(t *testing.T) {
 		t.Fatal("expected error when every address refuses the connection")
 	}
 }
+
+func TestLocalFetcherRelativeRepoPathSubPathAccepted(t *testing.T) {
+	tmp := t.TempDir()
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	subDir := filepath.Join(tmp, "repo", "sub")
+	if err := os.MkdirAll(subDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(subDir, "inner.go"), []byte("package sub\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(tmp); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.Chdir(origWD); err != nil {
+			t.Errorf("restore working directory: %v", err)
+		}
+	})
+
+	repo, err := (&LocalFetcher{}).Fetch(context.Background(), "./repo", FetchOptions{SubPath: "sub"})
+	if err != nil {
+		t.Fatalf("legitimate SubPath scan of a relative repo path was rejected: %v", err)
+	}
+	for k := range repo.Files {
+		if strings.HasSuffix(k, "inner.go") {
+			return
+		}
+	}
+	t.Errorf("expected inner.go among scanned files, keys: %v", fileKeys(repo.Files))
+}
