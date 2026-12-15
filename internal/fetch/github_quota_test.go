@@ -40,6 +40,7 @@ type quotaTestServer struct {
 	metadataExhausted  bool
 	treeOmitsSHA       bool
 	searchExhausted    bool
+	treeExhausted      bool
 }
 
 func (s *quotaTestServer) setSHA(sha string) {
@@ -82,10 +83,18 @@ func (s *quotaTestServer) handler() http.Handler {
 		})
 	})
 	mux.HandleFunc("/repos/test-owner/test-repo/git/trees/", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
 		s.mu.Lock()
 		omitSHA := s.treeOmitsSHA
+		treeEx := s.treeExhausted
 		s.mu.Unlock()
+		if treeEx {
+			w.Header().Set("X-RateLimit-Remaining", "0")
+			w.Header().Set("X-RateLimit-Reset", fmt.Sprintf("%d", s.resetAt))
+			w.WriteHeader(http.StatusForbidden)
+			w.Write([]byte(`{"message":"API rate limit exceeded"}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
 		tree := make([]map[string]string, 0, len(s.treePaths))
 		for _, p := range s.treePaths {
 			entry := map[string]string{"path": p, "type": "blob"}
@@ -653,5 +662,33 @@ func TestGitHubSearchRateLimitDoesNotExhaustCoreTracker(t *testing.T) {
 	}
 	if strings.Contains(allWarningsText(repo2), "quota") {
 		t.Errorf("run 2 should not report quota exhaustion:\n%s", allWarningsText(repo2))
+	}
+}
+
+// TestGitHubZeroFileRunDoesNotWipeResumeCache verifies a run whose tree
+// listing was quota-exhausted — zero files fetched — does not prune the
+// resumable cache entries of other commits of the same repo.
+func TestGitHubZeroFileRunDoesNotWipeResumeCache(t *testing.T) {
+	srv, s := newQuotaTestServer(t, 100)
+	s.mu.Lock()
+	s.treeExhausted = true
+	s.mu.Unlock()
+	cacheDir := t.TempDir()
+	if err := storeCachedFile(cacheDir, "test-owner", "test-repo", "oldsha999", "a.go", []byte("package old\n")); err != nil {
+		t.Fatalf("seeding prior-commit cache entry: %v", err)
+	}
+
+	repo, err := (&GitHubFetcher{BaseURL: srv.URL}).Fetch(context.Background(), "https://github.com/test-owner/test-repo", FetchOptions{CacheDir: cacheDir})
+	if err != nil {
+		t.Fatalf("Fetch failed: %v", err)
+	}
+	if len(repo.Files) != 0 {
+		t.Errorf("fetched %d files, want 0 (tree listing was quota-exhausted)", len(repo.Files))
+	}
+	if !strings.Contains(allWarningsText(repo), "quota") {
+		t.Errorf("expected quota coverage warning:\n%s", allWarningsText(repo))
+	}
+	if _, err := loadCachedFile(cacheDir, "test-owner", "test-repo", "oldsha999", "a.go"); err != nil {
+		t.Errorf("zero-file run wiped the resume cache for other commits: %v", err)
 	}
 }

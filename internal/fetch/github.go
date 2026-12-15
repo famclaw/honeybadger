@@ -292,8 +292,10 @@ func (g *GitHubFetcher) Fetch(ctx context.Context, url string, opts FetchOptions
 			Check:    "github-quota",
 			Message:  msg,
 		})
-	} else if cacheEnabled {
-		// Complete fetch at this commit: bound the cache to it.
+	} else if cacheEnabled && len(repo.Files) > 0 {
+		// Complete fetch at this commit: bound the cache to it. A run that
+		// produced no content (e.g. a quota-exhausted tree listing) must not
+		// wipe other commits' resumable entries.
 		pruneStaleCache(cacheDir, owner, repoName, sha)
 	}
 
