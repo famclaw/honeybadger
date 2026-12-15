@@ -545,6 +545,16 @@ func run(cfg runConfig) (int, error) {
 	}
 
 	// 9. LLM verdict
+	// Detected secret spans, including spans of suppressed findings: their
+	// file contents still reach the LLM endpoint, so the spans must be
+	// stripped from prompt inputs and from model-derived output text.
+	secretSpans := scan.CollectSecretSpans(allFindings)
+	for _, s := range outcome.Suppressed {
+		if s.Finding.SecretValue != "" {
+			secretSpans = append(secretSpans, s.Finding.SecretValue)
+		}
+	}
+
 	var llmVerdict *report.LLMVerdict
 	llmUsed := false
 	llmFailure := ""
@@ -557,9 +567,10 @@ func run(cfg runConfig) (int, error) {
 		defer llmCancel()
 
 		llmOpts := report.LLMOptions{
-			Paranoia: string(paranoia),
-			Platform: runtime.GOOS,
-			Tier:     tier,
+			Paranoia:    string(paranoia),
+			Platform:    runtime.GOOS,
+			Tier:        tier,
+			RedactSpans: secretSpans,
 		}
 		prompt := report.AssembleLLMPrompt(repo, allFindings, llmOpts)
 		v, err := report.CallLLM(llmCtx, prompt, cfg.LLMEndpoint, cfg.LLMKey, cfg.LLMModel)
@@ -573,6 +584,12 @@ func run(cfg runConfig) (int, error) {
 				fmt.Fprintf(os.Stderr, "warning: failed to write progress: %v\n", err)
 			}
 		} else if v != nil {
+			// Sanitize model-derived text in place: an escalating response that
+			// repeats a detected credential must not persist or emit it verbatim
+			// through any consumer of the verdict object (including the -db JSONL
+			// audit record).
+			v.Reasoning = scan.SanitizeSecrets(v.Reasoning, secretSpans)
+			v.KeyFinding = scan.SanitizeSecrets(v.KeyFinding, secretSpans)
 			llmVerdict = v
 			llmUsed = true
 		} else {

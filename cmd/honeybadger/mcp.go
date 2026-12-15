@@ -211,6 +211,16 @@ func runScan(ctx context.Context, repoURL, paranoiaStr, installedSHA, installedT
 	}
 
 	// 6. LLM verdict
+	// Detected secret spans, including spans of suppressed findings: their
+	// file contents still reach the LLM endpoint, so the spans must be
+	// stripped from prompt inputs and from model-derived output text.
+	secretSpans := scan.CollectSecretSpans(allFindings)
+	for _, s := range outcome.Suppressed {
+		if s.Finding.SecretValue != "" {
+			secretSpans = append(secretSpans, s.Finding.SecretValue)
+		}
+	}
+
 	var llmVerdict *report.LLMVerdict
 	llmUsed := false
 	if scan.AtLeast(paranoia, scan.ParanoiaFamily) && llmEndpoint != "" {
@@ -219,13 +229,19 @@ func runScan(ctx context.Context, repoURL, paranoiaStr, installedSHA, installedT
 		defer llmCancel()
 
 		llmOpts := report.LLMOptions{
-			Paranoia: string(paranoia),
-			Platform: runtime.GOOS,
-			Tier:     "online",
+			Paranoia:    string(paranoia),
+			Platform:    runtime.GOOS,
+			Tier:        "online",
+			RedactSpans: secretSpans,
 		}
 		prompt := report.AssembleLLMPrompt(repo, allFindings, llmOpts)
 		v, err := report.CallLLM(llmCtx, prompt, llmEndpoint, llmKey, llmModel)
 		if err == nil && v != nil {
+			// Sanitize model-derived text in place so an escalating response that
+			// repeats a detected credential cannot emit it verbatim through any
+			// consumer of the verdict object.
+			v.Reasoning = scan.SanitizeSecrets(v.Reasoning, secretSpans)
+			v.KeyFinding = scan.SanitizeSecrets(v.KeyFinding, secretSpans)
 			llmVerdict = v
 			llmUsed = true
 		}

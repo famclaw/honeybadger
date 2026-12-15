@@ -2,6 +2,7 @@ package secrets
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -17,6 +18,95 @@ func fakeSecret(parts ...string) string {
 		s += p
 	}
 	return s
+}
+
+// TestRunSecretsMixedContentAndSnippetRedaction covers the secret-span
+// cluster: placeholder/env-reference noise elsewhere on the same line must
+// not discard a genuine detector match, and the emitted snippet must never
+// contain the detected credential even when it consists of short runs
+// separated by punctuation.
+func TestRunSecretsMixedContentAndSnippetRedaction(t *testing.T) {
+	// Build fake credentials at runtime — these are NOT real secrets.
+	fakeAWSKey := fakeSecret("AKIA", "R7MYB2VN", "KCZW3Q5X")
+	fakeStripeKey := fakeSecret("sk_live_", "1234567890abcdef", "ghijklmn")
+
+	tests := []struct {
+		name            string
+		content         string
+		wantFindings    int
+		snippetMustHide string // substring that must NOT appear in any emitted snippet
+	}{
+		{
+			name:         "secret on a line with unrelated placeholder text is still detected",
+			content:      "# example config, changeme: aws_key = \"" + fakeAWSKey + "\"\n",
+			wantFindings: 1,
+		},
+		{
+			name:         "secret on a line with an env var reference is still detected",
+			content:      "key := os.Getenv(\"AWS_ACCESS_KEY_ID\") + \"" + fakeAWSKey + "\"\n",
+			wantFindings: 1,
+		},
+		{
+			name:            "snippet fully redacts a single-run credential",
+			content:         "const awsKey = \"" + fakeAWSKey + "\"\n",
+			wantFindings:    1,
+			snippetMustHide: fakeAWSKey,
+		},
+		{
+			name:            "snippet fully redacts a punctuated multi-run credential",
+			content:         "const stripeKey = \"" + fakeStripeKey + "\"\n",
+			wantFindings:    1,
+			snippetMustHide: fakeStripeKey,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			repo := &fetch.Repo{
+				URL:      "https://github.com/test/test",
+				Owner:    "test",
+				Name:     "test",
+				Platform: "github",
+				Files:    map[string][]byte{"config.go": []byte(tt.content)},
+			}
+
+			findings := runSecretsScanner(t, repo)
+			if len(findings) < tt.wantFindings {
+				t.Errorf("got %d findings, want at least %d", len(findings), tt.wantFindings)
+			}
+			if tt.snippetMustHide != "" {
+				for _, f := range findings {
+					if strings.Contains(f.Snippet, tt.snippetMustHide) {
+						t.Errorf("emitted snippet contains the detected secret: %q", f.Snippet)
+					}
+				}
+			}
+		})
+	}
+}
+
+// runSecretsScanner runs the secrets scanner over repo and collects findings.
+func runSecretsScanner(t *testing.T, repo *fetch.Repo) []scan.Finding {
+	t.Helper()
+	ch := make(chan scan.Finding, 100)
+	errs := make(chan scan.RuntimeError, 4)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	go func() {
+		Run(ctx, repo, scan.Options{Paranoia: scan.ParanoiaStrict}, ch, errs)
+		close(ch)
+		close(errs)
+	}()
+
+	var findings []scan.Finding
+	for f := range ch {
+		findings = append(findings, f)
+	}
+	for e := range errs {
+		t.Logf("scanner runtime error: %s", e.Message)
+	}
+	return findings
 }
 
 func TestRunSecrets(t *testing.T) {

@@ -4,11 +4,18 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/mark3labs/mcp-go/mcp"
@@ -244,4 +251,140 @@ func filterEnv(env []string, exclude ...string) []string {
 		}
 	}
 	return filtered
+}
+
+// mockLLM is a local stand-in for an OpenAI-compatible endpoint. It records
+// the request bodies it receives and returns a canned verdict. No live LLM
+// calls are made in tests.
+type mockLLM struct {
+	mu      sync.Mutex
+	bodies  []string
+	verdict string // JSON content of the assistant message
+}
+
+func (m *mockLLM) handler() http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		m.mu.Lock()
+		m.bodies = append(m.bodies, string(body))
+		m.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"choices":[{"message":{"content":%q}}]}`, m.verdict)
+	}
+}
+
+func (m *mockLLM) received() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return strings.Join(m.bodies, "\n")
+}
+
+// TestE2E_LLMInputRedactionAndAuditSanitization covers the LLM secret-span
+// cluster end to end: the request payload must not contain detected secret
+// spans, and a model response that repeats a credential must be sanitized
+// before it is persisted to the -db JSONL audit trail.
+func TestE2E_LLMInputRedactionAndAuditSanitization(t *testing.T) {
+	// Build fake credentials at runtime — these are NOT real secrets.
+	fakeAWSKey := "AKIA" + "R7MYB2VN" + "KCZW3Q5X"
+	plantedRun := "PROD" + "KEY0123456789abcdefghijklmnopqrstuvwxyzABCD"
+
+	t.Run("request payload omits detected secret spans", func(t *testing.T) {
+		mock := &mockLLM{verdict: `{"verdict":"FAIL","reasoning":"Credential exposure confirmed.","key_finding":null}`}
+		srv := httptest.NewServer(mock.handler())
+		defer srv.Close()
+
+		target := t.TempDir()
+		if err := os.WriteFile(filepath.Join(target, "config.go"), []byte(`const awsKey = "`+fakeAWSKey+`"`), 0644); err != nil {
+			t.Fatalf("write target: %v", err)
+		}
+		auditPath := filepath.Join(t.TempDir(), "audit.jsonl")
+
+		cmd := exec.Command(testBinary, "scan", target, "--paranoia", "family", "--llm", srv.URL, "--db", auditPath, "--format", "ndjson")
+		cmd.Env = filterEnv(os.Environ(), "HONEYBADGER_LLM", "HONEYBADGER_LLM_KEY", "HONEYBADGER_LLM_MODEL")
+		out, runErr := cmd.CombinedOutput()
+		requireExitCode(t, runErr, 2, string(out))
+
+		body := mock.received()
+		if body == "" {
+			t.Fatalf("mock LLM received no request (output: %s)", truncate(string(out), 400))
+		}
+		if strings.Contains(body, fakeAWSKey) {
+			t.Error("LLM request payload contains a detected secret span")
+		}
+		if strings.Contains(string(out), fakeAWSKey) {
+			t.Error("emitted NDJSON contains a detected secret (snippet not redacted)")
+		}
+	})
+
+	t.Run("model reasoning with planted secret is sanitized in audit", func(t *testing.T) {
+		mock := &mockLLM{verdict: fmt.Sprintf(`{"verdict":"FAIL","reasoning":"Blocked: credential %s must be rotated.","key_finding":null}`, plantedRun)}
+		srv := httptest.NewServer(mock.handler())
+		defer srv.Close()
+
+		target := t.TempDir()
+		if err := os.WriteFile(filepath.Join(target, "go.mod"), []byte("module test\n\ngo 1.19\n"), 0644); err != nil {
+			t.Fatalf("write target: %v", err)
+		}
+		auditPath := filepath.Join(t.TempDir(), "audit.jsonl")
+
+		cmd := exec.Command(testBinary, "scan", target, "--paranoia", "family", "--llm", srv.URL, "--db", auditPath, "--format", "ndjson")
+		cmd.Env = filterEnv(os.Environ(), "HONEYBADGER_LLM", "HONEYBADGER_LLM_KEY", "HONEYBADGER_LLM_MODEL")
+		out, runErr := cmd.CombinedOutput()
+		requireExitCode(t, runErr, 2, string(out))
+		if mock.received() == "" {
+			t.Fatalf("mock LLM received no request (output: %s)", truncate(string(out), 400))
+		}
+
+		data, err := os.ReadFile(auditPath)
+		if err != nil {
+			t.Fatalf("read audit: %v (output: %s)", err, truncate(string(out), 400))
+		}
+		var record map[string]any
+		dec := json.NewDecoder(bytes.NewReader(data))
+		for dec.More() {
+			var candidate map[string]any
+			if err := dec.Decode(&candidate); err != nil {
+				t.Fatalf("decode audit: %v", err)
+			}
+			if candidate["type"] == "result" {
+				record = candidate
+				break
+			}
+		}
+		if record == nil {
+			t.Fatalf("no result record in audit %s", truncate(string(data), 400))
+		}
+		reasoning, _ := record["reasoning"].(string)
+		if strings.Contains(reasoning, plantedRun) {
+			t.Errorf("audit reasoning contains the planted secret verbatim: %s", truncate(reasoning, 200))
+		}
+		if !strings.Contains(reasoning, "LLM verdict") {
+			t.Errorf("expected LLM-derived reasoning in audit, got: %s", truncate(reasoning, 200))
+		}
+	})
+}
+
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n] + "…"
+}
+
+// requireExitCode fails the test unless the scan exited with the given code.
+// A FAIL verdict must exit 2 (engine.ExitCodeForVerdict); any other status
+// means the binary never reached the verdict path and the assertions would
+// pass vacuously.
+func requireExitCode(t *testing.T, runErr error, want int, out string) {
+	t.Helper()
+	if runErr == nil {
+		t.Fatalf("scan exited 0, want %d (output: %s)", want, truncate(out, 400))
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(runErr, &exitErr) {
+		t.Fatalf("scan failed to run: %v (output: %s)", runErr, truncate(out, 400))
+	}
+	if exitErr.ExitCode() != want {
+		t.Fatalf("scan exit code = %d, want %d (output: %s)", exitErr.ExitCode(), want, truncate(out, 400))
+	}
 }
