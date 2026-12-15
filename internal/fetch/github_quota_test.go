@@ -38,6 +38,7 @@ type quotaTestServer struct {
 	resetAt                int64
 	sha                    string
 	metadataExhausted      bool
+	metadataZeroRemaining  bool
 	treeOmitsSHA           bool
 	searchExhausted        bool
 	treeExhausted          bool
@@ -74,6 +75,14 @@ func (s *quotaTestServer) handler() http.Handler {
 			w.WriteHeader(http.StatusForbidden)
 			w.Write([]byte(`{"message":"API rate limit exceeded"}`))
 			return
+		}
+		s.mu.Lock()
+		zeroRemaining := s.metadataZeroRemaining
+		s.mu.Unlock()
+		if zeroRemaining {
+			// Metadata succeeds but its headers forecast exhaustion:
+			// remaining=0 with the reset beyond maxRateLimitWait.
+			w.Header().Set("X-RateLimit-Remaining", "0")
 		}
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]interface{}{
@@ -912,5 +921,47 @@ func TestQuotaMessageSeparatesFetchedAndCached(t *testing.T) {
 	}
 	if !strings.Contains(text, "7 files are cached at") {
 		t.Errorf("cached-files sentence must reflect all scanned files at the commit:\n%s", text)
+	}
+}
+
+// TestResumeServesCacheUnderForecastExhaustion verifies that a run whose
+// quota is forecast-exhausted at loop entry still serves resume-cache hits
+// for candidates after the first uncached file. Breaking the loop on
+// forecast exhaustion strands cached files behind the break point — resume
+// would provide no benefit exactly in the scenario it was built for (rerun
+// under exhaustion with a shifted candidate list).
+func TestResumeServesCacheUnderForecastExhaustion(t *testing.T) {
+	cacheDir := t.TempDir()
+
+	// Run 1: cache a.go..c.go and g.go..h.go at the default commit SHA.
+	srv1, s1 := newQuotaTestServer(t, 100)
+	s1.mu.Lock()
+	s1.treePaths = []string{"a.go", "b.go", "c.go", "g.go", "h.go"}
+	s1.mu.Unlock()
+	if _, err := (&GitHubFetcher{BaseURL: srv1.URL}).Fetch(context.Background(), "https://github.com/test-owner/test-repo", FetchOptions{CacheDir: cacheDir}); err != nil {
+		t.Fatalf("run 1 fetch failed: %v", err)
+	}
+
+	// Run 2: the tree grew to 8 files (d.go..f.go are new) and the metadata
+	// headers forecast exhaustion at loop entry. Cached files behind the
+	// first uncached candidate must still be served, with no API requests.
+	srv2, s2 := newQuotaTestServer(t, 0)
+	s2.mu.Lock()
+	s2.metadataZeroRemaining = true
+	s2.mu.Unlock()
+	repo, err := (&GitHubFetcher{BaseURL: srv2.URL}).Fetch(context.Background(), "https://github.com/test-owner/test-repo", FetchOptions{CacheDir: cacheDir})
+	if err != nil {
+		t.Fatalf("run 2 fetch failed: %v", err)
+	}
+	for _, path := range []string{"a.go", "b.go", "c.go", "g.go", "h.go"} {
+		if _, ok := repo.Files[path]; !ok {
+			t.Errorf("%s was cached but not served under forecast exhaustion", path)
+		}
+	}
+	if len(repo.Files) != 5 {
+		t.Errorf("served %d files, want 5 (cached only)", len(repo.Files))
+	}
+	if got := s2.contentReqs.Load(); got != 0 {
+		t.Errorf("issued %d content requests under forecast exhaustion, want 0", got)
 	}
 }

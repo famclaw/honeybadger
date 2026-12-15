@@ -238,18 +238,23 @@ func (g *GitHubFetcher) Fetch(ctx context.Context, url string, opts FetchOptions
 				os.Remove(cachedFilePath(cacheDir, owner, repoName, sha, path))
 			}
 		}
-		// Forecast: stop before issuing a request that quota headers say will fail.
+		// Forecast: skip requests that quota headers say will fail, but keep
+		// iterating so resume-cache hits behind this candidate are still
+		// served. Breaking here would strand cached files after the break
+		// point — exactly when resume matters most (rerun under exhaustion
+		// with a shifted candidate list).
 		if g.quota.stopped() {
 			quotaStop = true
-			break
+			continue
 		}
 		content, err := g.fetchFileContent(ctx, owner, repoName, path, ref, token)
 		if err != nil {
-			// Quota exhaustion is a stop condition, not a per-file failure:
-			// continuing would burn a doomed request per remaining file.
+			// Quota exhaustion stops new requests, not the loop: keep
+			// iterating so cache hits behind this candidate are served
+			// without issuing doomed requests.
 			if errors.Is(err, errQuotaExhausted) || g.quota.stopped() {
 				quotaStop = true
-				break
+				continue
 			}
 			// A file present in the tree but not fetchable means the scan is
 			// coverage-incomplete. Report it rather than dropping it silently.
