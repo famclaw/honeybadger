@@ -480,7 +480,7 @@ honeybadger/
 
 ## Status
 
-**v0.8.1 released** -- [download binaries](https://github.com/famclaw/honeybadger/releases/tag/v0.8.1)
+**v0.8.2 released** -- [download binaries](https://github.com/famclaw/honeybadger/releases/tag/v0.8.2)
 
 Eight scanners: secrets, cve, supplychain, meta, capability, skillsafety,
 attestation, mcptool. The `mcptool` scanner analyzes MCP tool definitions for
