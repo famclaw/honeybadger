@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.8.2
+
+### Fixed
+
+- **Fail-closed verdict and audit integrity hardening (#130):** Tightened verdict computation and audit record integrity so incomplete or errored scanner paths fail closed rather than silently passing.
+- **Fetch containment hardening (#131):** Added egress policy enforcement, path confinement, archive extraction budgets, and coverage-gap reporting for remote fetches.
+- **LLM secret-span redaction (#132):** Redacts detected secret spans from LLM inputs and model-derived outputs before sending or emitting reports.
+- **GitHub fetch quota budgeting and commit-pinned resume (#133):** Tracks GitHub API quota budgets, surfaces auth mode clearly, and pins resume state to exact commit SHAs.
+
+### Dependencies
+
+- Bumped `github.com/mark3labs/mcp-go` from 1.4.0 to 1.8.0 (#124, #125, #129) and `github/codeql-action` from 4.39.1 to 4.39.6 (#123, #126, #128).
+
 ## v0.8.1 (preparation)
 
 ### Changed
