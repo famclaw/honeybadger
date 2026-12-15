@@ -195,9 +195,28 @@ func (g *GitHubFetcher) Fetch(ctx context.Context, url string, opts FetchOptions
 		// persist indefinitely; expired entries are also rejected lazily on
 		// load.
 		pruneExpiredCache(cacheDir)
+	} else {
+		// An opted-out run (--no-cache) still enforces retention on the
+		// cache directory: entries from earlier caching runs — repository
+		// source that may contain text the secrets scanner flags — would
+		// otherwise persist with no code path that ever removes them. The
+		// sweep only deletes entries older than the retention TTL, so it
+		// never touches a concurrent run's fresh data. An explicit
+		// HONEYBADGER_CACHE_DIR="" opt-out resolves to no directory and
+		// skips the sweep.
+		sweepDir := cacheDir
+		if sweepDir == "" {
+			sweepDir = DefaultCacheDir()
+		}
+		if sweepDir != "" {
+			pruneExpiredCache(sweepDir)
+		}
 	}
 
 	quotaStop := false
+	// Track newly fetched and cache-served files separately: the
+	// quota-stop message must not claim cache-served entries as fetches.
+	var fetchedNew, servedCached int
 	for _, cand := range candidates {
 		path := cand.path
 		if cacheEnabled {
@@ -210,6 +229,7 @@ func (g *GitHubFetcher) Fetch(ctx context.Context, url string, opts FetchOptions
 				// as clean.
 				if cand.sha != "" && gitBlobSHA(cached) == cand.sha {
 					repo.Files[path] = cached
+					servedCached++
 					if isSecurityMDPath(path) {
 						hasSecurityMD = true
 					}
@@ -263,6 +283,7 @@ func (g *GitHubFetcher) Fetch(ctx context.Context, url string, opts FetchOptions
 			continue
 		}
 		repo.Files[path] = content
+		fetchedNew++
 		// The SECURITY.MD signal is tied to content actually obtained: a
 		// quota stop, fetch failure, or size-cap rejection must not report
 		// the file as present when it was never read.
@@ -284,13 +305,17 @@ func (g *GitHubFetcher) Fetch(ctx context.Context, url string, opts FetchOptions
 
 	if quotaStop {
 		g.quota.markExhausted()
-		msg := fmt.Sprintf("GitHub API quota exhausted after fetching %d of %d files; scan is coverage-incomplete.", len(repo.Files), len(candidates))
+		msg := fmt.Sprintf("GitHub API quota exhausted after fetching %d of %d files", fetchedNew, len(candidates))
+		if servedCached > 0 {
+			msg += fmt.Sprintf("; %d more files were served from the resume cache without API requests", servedCached)
+		}
+		msg += "; scan is coverage-incomplete."
 		msg += " " + g.quotaResumeHint()
 		if sha != "" {
 			msg += fmt.Sprintf(" Content is pinned to commit %s; a rerun continues from it instead of restarting.", sha)
 		}
 		if cacheEnabled {
-			msg += fmt.Sprintf(" %d fetched files are cached at %s and will be skipped on rerun.", len(repo.Files), cacheDir)
+			msg += fmt.Sprintf(" %d files are cached at %s and will be skipped on rerun.", len(repo.Files), cacheDir)
 		}
 		repo.CoverageWarnings = append(repo.CoverageWarnings, CoverageWarning{
 			Type:     "coverage-incomplete",

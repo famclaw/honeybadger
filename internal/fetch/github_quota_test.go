@@ -836,3 +836,81 @@ func TestPruneStaleCacheSkipsRecentCommitDirs(t *testing.T) {
 		t.Error("abandoned commit dir older than the retention TTL survived pruning")
 	}
 }
+
+// TestNoCacheRunPurgesExpiredEntries verifies an opted-out run (--no-cache,
+// empty CacheDir) still enforces retention on the cache directory: entries
+// from earlier caching runs — repository source that may contain text the
+// secrets scanner flags — must not persist indefinitely with no code path
+// that ever removes them. The sweep only deletes entries older than the
+// retention TTL; fresh entries are untouched.
+func TestNoCacheRunPurgesExpiredEntries(t *testing.T) {
+	cacheDir := t.TempDir()
+	t.Setenv("HONEYBADGER_CACHE_DIR", cacheDir)
+
+	if err := storeCachedFile(cacheDir, "o", "r", "sha-old", "f.go", []byte("package old\n")); err != nil {
+		t.Fatalf("seed expired entry: %v", err)
+	}
+	if err := storeCachedFile(cacheDir, "o", "r", "sha-new", "f.go", []byte("package new\n")); err != nil {
+		t.Fatalf("seed fresh entry: %v", err)
+	}
+	oldPath := cachedFilePath(cacheDir, "o", "r", "sha-old", "f.go")
+	freshPath := cachedFilePath(cacheDir, "o", "r", "sha-new", "f.go")
+	stale := time.Now().Add(-8 * 24 * time.Hour)
+	if err := os.Chtimes(oldPath, stale, stale); err != nil {
+		t.Fatalf("age expired entry: %v", err)
+	}
+
+	srv, _ := newQuotaTestServer(t, 100)
+	repo, err := (&GitHubFetcher{BaseURL: srv.URL}).Fetch(context.Background(), "https://github.com/test-owner/test-repo", FetchOptions{})
+	if err != nil {
+		t.Fatalf("Fetch failed: %v", err)
+	}
+	if len(repo.Files) != 8 {
+		t.Errorf("fetched %d files, want 8", len(repo.Files))
+	}
+	if _, err := os.Stat(oldPath); !os.IsNotExist(err) {
+		t.Error("expired cache entry survived an opted-out run; --no-cache never purges past writes")
+	}
+	if _, err := os.Stat(freshPath); err != nil {
+		t.Errorf("fresh cache entry was purged by an opted-out run: %v", err)
+	}
+}
+
+// TestQuotaMessageSeparatesFetchedAndCached verifies the quota-stop message
+// counts newly fetched files and cache-served files separately: a resumed
+// run must not claim it "fetched" files that the resume cache served
+// without any API request.
+func TestQuotaMessageSeparatesFetchedAndCached(t *testing.T) {
+	cacheDir := t.TempDir()
+
+	// Run 1: cache a.go..e.go at the default commit SHA.
+	srv1, s1 := newQuotaTestServer(t, 100)
+	s1.mu.Lock()
+	s1.treePaths = []string{"a.go", "b.go", "c.go", "d.go", "e.go"}
+	s1.mu.Unlock()
+	if _, err := (&GitHubFetcher{BaseURL: srv1.URL}).Fetch(context.Background(), "https://github.com/test-owner/test-repo", FetchOptions{CacheDir: cacheDir}); err != nil {
+		t.Fatalf("run 1 fetch failed: %v", err)
+	}
+
+	// Run 2: the tree grew to 8 files and only 2 content requests succeed
+	// before quota exhausts. a.go..e.go come from cache, f.go and g.go are
+	// fetched new, h.go hits the 403.
+	srv2, _ := newQuotaTestServer(t, 2)
+	repo, err := (&GitHubFetcher{BaseURL: srv2.URL}).Fetch(context.Background(), "https://github.com/test-owner/test-repo", FetchOptions{CacheDir: cacheDir})
+	if err != nil {
+		t.Fatalf("run 2 fetch failed: %v", err)
+	}
+	text := allWarningsText(repo)
+	if !strings.Contains(text, "fetching 2 of 8") {
+		t.Errorf("quota message must count newly fetched files only (want 'fetching 2 of 8'):\n%s", text)
+	}
+	if !strings.Contains(text, "5 more files were served from the resume cache") {
+		t.Errorf("quota message must report cache-served files separately:\n%s", text)
+	}
+	if strings.Contains(text, "fetching 7 of 8") || strings.Contains(text, "fetching 8 of 8") {
+		t.Errorf("quota message conflates cache-served entries with fetches:\n%s", text)
+	}
+	if !strings.Contains(text, "7 files are cached at") {
+		t.Errorf("cached-files sentence must reflect all scanned files at the commit:\n%s", text)
+	}
+}
