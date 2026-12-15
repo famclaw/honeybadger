@@ -478,7 +478,8 @@ func TestGitHubPartialRepoHasFetchedAt(t *testing.T) {
 
 // TestStoreCachedFileAtomicAndPruned verifies cache entries are written
 // atomically (no temp-file debris after a successful store) and that
-// pruneStaleCache removes stray temp files left by an interrupted run.
+// pruneStaleCache removes only TTL-aged stray temp files, leaving fresh
+// in-flight temp files of a concurrent writer untouched.
 func TestStoreCachedFileAtomicAndPruned(t *testing.T) {
 	cacheDir := t.TempDir()
 	content := []byte("package main\n// full content\n")
@@ -495,14 +496,29 @@ func TestStoreCachedFileAtomicAndPruned(t *testing.T) {
 	}
 
 	// Simulate debris from an interrupted run inside the kept commit dir.
-	stray := filepath.Join(cacheDir, "github", cacheEncode("o"), cacheEncode("r"), cacheEncode("sha1"), ".tmp-stray")
+	// Only debris older than the retention TTL is removed; a fresh .tmp-*
+	// file may be an in-flight atomic write by a concurrent scan of the same
+	// repo/commit and must survive until its os.Rename completes.
+	commitDir := filepath.Join(cacheDir, "github", cacheEncode("o"), cacheEncode("r"), cacheEncode("sha1"))
+	stray := filepath.Join(commitDir, ".tmp-stray")
 	if err := os.WriteFile(stray, []byte("partial"), 0o600); err != nil {
 		t.Fatalf("seeding stray tmp file: %v", err)
+	}
+	old := time.Now().Add(-8 * 24 * time.Hour)
+	if err := os.Chtimes(stray, old, old); err != nil {
+		t.Fatalf("age stray tmp file: %v", err)
+	}
+	inflight := filepath.Join(commitDir, ".tmp-inflight")
+	if err := os.WriteFile(inflight, []byte("partial"), 0o600); err != nil {
+		t.Fatalf("seeding in-flight tmp file: %v", err)
 	}
 	pruneStaleCache(cacheDir, "o", "r", "sha1")
 
 	if _, err := os.Stat(stray); !os.IsNotExist(err) {
-		t.Errorf("stray temp file survived pruneStaleCache (stat err: %v)", err)
+		t.Errorf("aged stray temp file survived pruneStaleCache (stat err: %v)", err)
+	}
+	if _, err := os.Stat(inflight); err != nil {
+		t.Errorf("in-flight temp file was removed by pruneStaleCache; a concurrent writer's os.Rename would fail with ENOENT: %v", err)
 	}
 	// The kept entry must survive pruning.
 	if _, err := loadCachedFile(cacheDir, "o", "r", "sha1", "a.go"); err != nil {
