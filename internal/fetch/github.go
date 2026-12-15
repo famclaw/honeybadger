@@ -31,9 +31,28 @@ type GitHubFetcher struct {
 	// BaseURL overrides the GitHub API base URL. Defaults to "https://api.github.com".
 	BaseURL string
 
-	// quota tracks the API rate-limit state observed from response headers.
-	// Initialized on first Fetch; nil-safe (treated as unknown quota).
-	quota *quotaTracker
+	// quota tracks the core API rate-limit state observed from response
+	// headers. Initialized on first Fetch; nil-safe (treated as unknown
+	// quota). Search endpoints have a separate bucket tracked in searchQuota.
+	quota       *quotaTracker
+	searchQuota *quotaTracker
+}
+
+// quotaFor returns the rate-limit tracker for an API path. GitHub enforces
+// separate buckets per endpoint class: /search/* has its own (30 req/min)
+// limit, and its headers must never pollute the core tracker that forecasts
+// file-fetch requests.
+func (g *GitHubFetcher) quotaFor(path string) *quotaTracker {
+	if strings.HasPrefix(path, "/search/") {
+		if g.searchQuota == nil {
+			g.searchQuota = &quotaTracker{}
+		}
+		return g.searchQuota
+	}
+	if g.quota == nil {
+		g.quota = &quotaTracker{}
+	}
+	return g.quota
 }
 
 func (g *GitHubFetcher) baseURL() string {
@@ -512,7 +531,8 @@ func (g *GitHubFetcher) githubAPI(ctx context.Context, path, token string) ([]by
 
 		// Track quota from response headers on every response (success or
 		// error) so the caller can forecast and stop before doomed requests.
-		g.quota.observe(resp.Header)
+		// Each endpoint class records into its own bucket tracker.
+		g.quotaFor(path).observe(resp.Header)
 
 		// Handle rate limiting
 		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusForbidden {
@@ -526,7 +546,7 @@ func (g *GitHubFetcher) githubAPI(ctx context.Context, path, token string) ([]by
 					if waitDur > maxRateLimitWait {
 						// Reset is too far out: report exhaustion instead of
 						// burning a request per remaining file.
-						g.quota.markExhausted()
+						g.quotaFor(path).markExhausted()
 						return nil, nil, &QuotaExhaustedError{Path: path, ResetAt: resetTime, Remaining: 0}
 					}
 					if waitDur > 0 {

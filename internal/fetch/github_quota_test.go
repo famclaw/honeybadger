@@ -39,6 +39,7 @@ type quotaTestServer struct {
 	sha                string
 	metadataExhausted  bool
 	treeOmitsSHA       bool
+	searchExhausted    bool
 }
 
 func (s *quotaTestServer) setSHA(sha string) {
@@ -118,6 +119,18 @@ func (s *quotaTestServer) handler() http.Handler {
 		w.Write([]byte(`[]`))
 	})
 	mux.HandleFunc("/search/issues", func(w http.ResponseWriter, r *http.Request) {
+		s.mu.Lock()
+		searchEx := s.searchExhausted
+		s.mu.Unlock()
+		if searchEx {
+			// The search bucket (30 req/min) is separate from the core API
+			// bucket; its exhaustion headers must not affect core forecasting.
+			w.Header().Set("X-RateLimit-Remaining", "0")
+			w.Header().Set("X-RateLimit-Reset", fmt.Sprintf("%d", s.resetAt))
+			w.WriteHeader(http.StatusForbidden)
+			w.Write([]byte(`{"message":"API rate limit exceeded"}`))
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		w.Write([]byte(`{"items":[]}`))
 	})
@@ -599,5 +612,46 @@ func TestPruneExpiredCacheSweep(t *testing.T) {
 	// repo-b held only expired entries: its directories must be gone.
 	if _, err := os.Stat(filepath.Join(cacheDir, "github", cacheEncode("owner1"), "repo-b")); !os.IsNotExist(err) {
 		t.Errorf("empty repo-b dir survived sweep (stat err: %v)", err)
+	}
+}
+
+// TestGitHubSearchRateLimitDoesNotExhaustCoreTracker verifies rate-limit
+// buckets are tracked per endpoint class: a search-endpoint 403 (its own
+// 30 req/min bucket) must not poison the core API tracker, which would make
+// a reused fetcher falsely forecast quota exhaustion.
+func TestGitHubSearchRateLimitDoesNotExhaustCoreTracker(t *testing.T) {
+	srv, s := newQuotaTestServer(t, 100)
+	s.mu.Lock()
+	s.searchExhausted = true
+	s.mu.Unlock()
+
+	fetcher := &GitHubFetcher{BaseURL: srv.URL}
+	const repoURL = "https://github.com/test-owner/test-repo"
+
+	repo1, err := fetcher.Fetch(context.Background(), repoURL, FetchOptions{})
+	if err != nil {
+		t.Fatalf("run 1 Fetch failed: %v", err)
+	}
+	if len(repo1.Files) != 8 {
+		t.Errorf("run 1 fetched %d files, want 8", len(repo1.Files))
+	}
+	if strings.Contains(allWarningsText(repo1), "quota") {
+		t.Errorf("run 1 should not report core quota exhaustion after a search-bucket 403:\n%s", allWarningsText(repo1))
+	}
+	// The core tracker must not carry search-bucket exhaustion state: a
+	// subsequent forecast on a reused fetcher would falsely say "stopped".
+	if fetcher.quota.stopped() {
+		t.Error("search-bucket 403 poisoned the core quota tracker: stopped()=true after run 1")
+	}
+
+	repo2, err := fetcher.Fetch(context.Background(), repoURL, FetchOptions{})
+	if err != nil {
+		t.Fatalf("run 2 Fetch failed: %v", err)
+	}
+	if len(repo2.Files) != 8 {
+		t.Errorf("run 2 (reused fetcher) fetched %d files, want 8 — search bucket polluted the core tracker", len(repo2.Files))
+	}
+	if strings.Contains(allWarningsText(repo2), "quota") {
+		t.Errorf("run 2 should not report quota exhaustion:\n%s", allWarningsText(repo2))
 	}
 }
