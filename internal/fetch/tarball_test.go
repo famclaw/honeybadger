@@ -727,6 +727,9 @@ func TestExtractZip_HealthyArchiveNoWarnings(t *testing.T) {
 // degraded. An archive of legitimately binary assets is NOT an empty
 // selection and must not warn.
 func TestFetch_EmptyScopeYieldsCoverageWarning(t *testing.T) {
+	// The destination policy blocks loopback by default; this test serves
+	// its archives over httptest on 127.0.0.1, so allow it explicitly.
+	t.Setenv("HONEYBADGER_TARBALL_ALLOWED_CIDRS", "127.0.0.0/8")
 	healthy := buildStoredZip(t, "repo-main/readme.txt", "hello")
 	binary := buildStoredZip(t, "repo-main/logo.png", "fake-png-bytes")
 

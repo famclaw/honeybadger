@@ -6,13 +6,17 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/binary"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
+	"unicode/utf16"
 )
 
 // TarballFetcher downloads and extracts .tar.gz or .zip archives from URLs.
@@ -26,7 +30,7 @@ func (t *TarballFetcher) Fetch(ctx context.Context, url string, opts FetchOption
 		return nil, fmt.Errorf("tarball: creating request: %w", err)
 	}
 
-	resp, err := httpClient.Do(req)
+	resp, err := newTarballClient().Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("tarball: downloading %s: %w", url, err)
 	}
@@ -36,9 +40,13 @@ func (t *TarballFetcher) Fetch(ctx context.Context, url string, opts FetchOption
 		return nil, fmt.Errorf("tarball: download %s returned status %d", url, resp.StatusCode)
 	}
 
-	data, err := io.ReadAll(resp.Body)
+	maxDownload := maxDownloadBytes()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, int64(maxDownload)+1))
 	if err != nil {
 		return nil, fmt.Errorf("tarball: reading response body: %w", err)
+	}
+	if len(data) > maxDownload {
+		return nil, fmt.Errorf("tarball: archive download exceeds %d-byte limit", maxDownload)
 	}
 
 	var files map[string][]byte
@@ -119,6 +127,20 @@ func (l *LocalFetcher) Fetch(ctx context.Context, path string, opts FetchOptions
 			rootReal = abs
 		} else {
 			rootReal = root
+		}
+	}
+
+	// A SubPath selection must stay inside the repository root: a
+	// parent-relative value would otherwise walk the scanner host's
+	// filesystem outside the scanned tree and pull out-of-repo content
+	// into findings.
+	if opts.SubPath != "" {
+		baseReal := path
+		if r, serr := filepath.EvalSymlinks(path); serr == nil {
+			baseReal = r
+		}
+		if !pathWithinRoot(baseReal, rootReal) {
+			return nil, fmt.Errorf("local: subpath %q escapes the repository root", opts.SubPath)
 		}
 	}
 
@@ -225,7 +247,9 @@ func (l *LocalFetcher) Fetch(ctx context.Context, path string, opts FetchOptions
 			unreadable(readErr)
 			return nil
 		}
-		if containsNullByte(header[:n]) {
+		// BOM-marked UTF-16 text carries null bytes but is text, so it
+		// is exempt from the binary skip and transcoded below.
+		if !hasUTF16BOM(header[:n]) && containsNullByte(header[:n]) {
 			return nil // skip binary files
 		}
 
@@ -234,6 +258,9 @@ func (l *LocalFetcher) Fetch(ctx context.Context, path string, opts FetchOptions
 		if err != nil {
 			unreadable(err)
 			return nil
+		}
+		if t, ok := transcodeUTF16(content); ok {
+			content = t
 		}
 
 		files[relPath] = content
@@ -261,16 +288,22 @@ func (l *LocalFetcher) Fetch(ctx context.Context, path string, opts FetchOptions
 		})
 	}
 
-	// Try to read HEAD SHA from .git
+	// Try to read HEAD SHA from .git. The ref target must stay inside
+	// .git, and symlinks are resolved before the containment check: a
+	// hostile ref path or a symlink planted at the ref must not turn the
+	// SHA lookup into an arbitrary-file read with host permissions.
 	sha := ""
 	headFile := filepath.Join(path, ".git", "HEAD")
 	if headData, err := os.ReadFile(headFile); err == nil {
 		headStr := strings.TrimSpace(string(headData))
 		if strings.HasPrefix(headStr, "ref: ") {
 			refPath := strings.TrimPrefix(headStr, "ref: ")
-			refFile := filepath.Join(path, ".git", refPath)
-			if refData, err := os.ReadFile(refFile); err == nil {
-				sha = strings.TrimSpace(string(refData))
+			gitDir := resolveForContainment(filepath.Join(path, ".git"))
+			refFile := resolveForContainment(filepath.Join(path, ".git", refPath))
+			if pathWithinRoot(gitDir, refFile) {
+				if refData, err := os.ReadFile(refFile); err == nil {
+					sha = strings.TrimSpace(string(refData))
+				}
 			}
 		} else {
 			sha = headStr
@@ -323,6 +356,9 @@ func extractTarGz(data []byte, subPath string) (map[string][]byte, archiveScope,
 	tr := tar.NewReader(gzr)
 	var entries []archiveEntry
 	var totalRead int64
+	entryLimit := maxArchiveEntries()
+	totalLimit := archiveTotalLimit()
+	entryCount := 0
 	for {
 		hdr, err := tr.Next()
 		if err == io.EOF {
@@ -336,6 +372,11 @@ func extractTarGz(data []byte, subPath string) (map[string][]byte, archiveScope,
 			continue
 		}
 
+		entryCount++
+		if entryCount > entryLimit {
+			return nil, archiveScope{}, fmt.Errorf("tarball: archive exceeds %d-entry limit", entryLimit)
+		}
+
 		content, err := io.ReadAll(io.LimitReader(tr, maxArchiveEntryBytes+1))
 		if err != nil {
 			return nil, archiveScope{}, fmt.Errorf("reading file %s: %w", hdr.Name, err)
@@ -344,8 +385,8 @@ func extractTarGz(data []byte, subPath string) (map[string][]byte, archiveScope,
 			return nil, archiveScope{}, fmt.Errorf("tar entry %s exceeds %d-byte per-entry limit", hdr.Name, maxArchiveEntryBytes)
 		}
 		totalRead += int64(len(content))
-		if totalRead > maxArchiveTotalBytes {
-			return nil, archiveScope{}, fmt.Errorf("tar.gz expands beyond %d-byte total limit (possible decompression bomb)", maxArchiveTotalBytes)
+		if totalRead > totalLimit {
+			return nil, archiveScope{}, fmt.Errorf("tar.gz expands beyond %d-byte total limit (possible decompression bomb)", totalLimit)
 		}
 		entries = append(entries, archiveEntry{name: hdr.Name, content: content})
 	}
@@ -370,6 +411,11 @@ func extractZip(data []byte, subPath string) (map[string][]byte, archiveScope, [
 	var entries []archiveEntry
 	var warnings []CoverageWarning
 	var totalRead int64
+	entryLimit := maxArchiveEntries()
+	totalLimit := archiveTotalLimit()
+	if len(zr.File) > entryLimit {
+		return nil, archiveScope{}, warnings, fmt.Errorf("tarball: archive exceeds %d-entry limit", entryLimit)
+	}
 	for _, f := range zr.File {
 		if f.FileInfo().IsDir() {
 			continue
@@ -402,8 +448,8 @@ func extractZip(data []byte, subPath string) (map[string][]byte, archiveScope, [
 			return nil, archiveScope{}, warnings, fmt.Errorf("zip entry %s exceeds %d-byte per-entry limit", f.Name, maxArchiveEntryBytes)
 		}
 		totalRead += int64(len(content))
-		if totalRead > maxArchiveTotalBytes {
-			return nil, archiveScope{}, warnings, fmt.Errorf("zip expands beyond %d-byte total limit (possible decompression bomb)", maxArchiveTotalBytes)
+		if totalRead > totalLimit {
+			return nil, archiveScope{}, warnings, fmt.Errorf("zip expands beyond %d-byte total limit (possible decompression bomb)", totalLimit)
 		}
 		entries = append(entries, archiveEntry{name: f.Name, content: content})
 	}
@@ -544,6 +590,11 @@ func indexArchiveEntries(entries []archiveEntry, subPath string) (map[string][]b
 		if isBinaryExtension(path) {
 			continue
 		}
+		// BOM-marked UTF-16 text carries null bytes but is text: transcode
+		// it before the binary filter so it is scanned, not silently omitted.
+		if t, ok := transcodeUTF16(e.content); ok {
+			e.content = t
+		}
 		if containsNullByte(e.content[:min(512, len(e.content))]) {
 			continue // binary content is out of scan scope
 		}
@@ -568,6 +619,21 @@ func pathWithinRoot(root, target string) bool {
 	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
+// resolveForContainment prepares a path for pathWithinRoot: symlinks are
+// resolved first so the check sees the real target, then the path is made
+// absolute. A path that cannot be symlink-resolved (broken link, missing
+// file) falls back to its absolute lexical form, which the containment
+// check still rejects when it points outside the root.
+func resolveForContainment(p string) string {
+	if r, err := filepath.EvalSymlinks(p); err == nil {
+		p = r
+	}
+	if a, err := filepath.Abs(p); err == nil {
+		p = a
+	}
+	return p
+}
+
 // containsNullByte checks if a byte slice contains a null byte (binary indicator).
 func containsNullByte(data []byte) bool {
 	for _, b := range data {
@@ -576,4 +642,198 @@ func containsNullByte(data []byte) bool {
 		}
 	}
 	return false
+}
+
+// isUTF32BOM reports whether data starts with a four-byte UTF-32 BOM. The
+// little-endian form opens with the same two bytes as the UTF-16LE BOM, so
+// UTF-32 must be recognized first or it decodes as mojibake UTF-16.
+func isUTF32BOM(data []byte) bool {
+	return bytes.HasPrefix(data, []byte{0xFF, 0xFE, 0x00, 0x00}) ||
+		bytes.HasPrefix(data, []byte{0x00, 0x00, 0xFE, 0xFF})
+}
+
+// hasUTF16BOM reports whether data starts with a UTF-16 BOM (LE or BE).
+// Such files are text even though their null bytes would look binary.
+// UTF-32 BOM files are not UTF-16 text; they stay on the binary path.
+func hasUTF16BOM(data []byte) bool {
+	if isUTF32BOM(data) {
+		return false
+	}
+	return bytes.HasPrefix(data, []byte{0xFF, 0xFE}) || bytes.HasPrefix(data, []byte{0xFE, 0xFF})
+}
+
+// transcodeUTF16 converts BOM-marked UTF-16 text to UTF-8. It reports false
+// when data carries no UTF-16 BOM, leaving the caller's binary heuristics intact.
+func transcodeUTF16(data []byte) ([]byte, bool) {
+	var order binary.ByteOrder
+	var body []byte
+	switch {
+	case isUTF32BOM(data):
+		return nil, false
+	case bytes.HasPrefix(data, []byte{0xFF, 0xFE}):
+		order, body = binary.LittleEndian, data[2:]
+	case bytes.HasPrefix(data, []byte{0xFE, 0xFF}):
+		order, body = binary.BigEndian, data[2:]
+	default:
+		return nil, false
+	}
+	body = body[:len(body)-len(body)%2]
+	units := make([]uint16, len(body)/2)
+	for i := range units {
+		units[i] = order.Uint16(body[i*2:])
+	}
+	return []byte(string(utf16.Decode(units))), true
+}
+
+// blockedInternalCIDRs are address ranges the tarball fetcher refuses to
+// contact unless the operator explicitly allows them. An online caller must
+// not be able to turn the scanner host into a probe of internal networks.
+var blockedInternalCIDRs = parseCIDRs([]string{
+	"0.0.0.0/8",
+	"10.0.0.0/8",
+	"100.64.0.0/10",
+	"127.0.0.0/8",
+	"169.254.0.0/16",
+	"172.16.0.0/12",
+	"192.168.0.0/16",
+	"198.18.0.0/15",
+	"::1/128",
+	"fc00::/7",
+	"fe80::/10",
+})
+
+func parseCIDRs(cidrs []string) []*net.IPNet {
+	var out []*net.IPNet
+	for _, c := range cidrs {
+		if _, n, err := net.ParseCIDR(strings.TrimSpace(c)); err == nil {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+func containsIP(nets []*net.IPNet, ip net.IP) bool {
+	for _, n := range nets {
+		if n.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// tarballAllowedCIDRs returns the internal ranges explicitly allowed via
+// HONEYBADGER_TARBALL_ALLOWED_CIDRS (comma-separated CIDRs).
+func tarballAllowedCIDRs() []*net.IPNet {
+	s := os.Getenv("HONEYBADGER_TARBALL_ALLOWED_CIDRS")
+	if strings.TrimSpace(s) == "" {
+		return nil
+	}
+	return parseCIDRs(strings.Split(s, ","))
+}
+
+// destinationAllowed reports whether ip may be contacted. Internal ranges are
+// blocked unless explicitly allowed.
+func destinationAllowed(ip net.IP) bool {
+	if containsIP(blockedInternalCIDRs, ip) {
+		return containsIP(tarballAllowedCIDRs(), ip)
+	}
+	return true
+}
+
+// validatedDialAddrs resolves host, enforces the destination policy, and
+// returns every allowed address in resolution order. The connection goes to
+// an exact IP that passed the check, so a DNS server that answers differently
+// on a second lookup (rebinding) cannot steer the connection at an internal
+// address. TLS continues to verify the original hostname: net/http sets
+// ServerName from the request URL, independently of the dial address.
+func validatedDialAddrs(host, port string) ([]string, error) {
+	ips, err := net.LookupIP(host)
+	if err != nil {
+		return nil, fmt.Errorf("tarball: resolving %s: %w", host, err)
+	}
+	var addrs []string
+	for _, ip := range ips {
+		if destinationAllowed(ip) {
+			addrs = append(addrs, net.JoinHostPort(ip.String(), port))
+		}
+	}
+	if len(addrs) == 0 {
+		return nil, fmt.Errorf("tarball: destination %s resolves only to blocked internal addresses; set HONEYBADGER_TARBALL_ALLOWED_CIDRS to allow them explicitly", host)
+	}
+	return addrs, nil
+}
+
+// dialEach connects to the first address that accepts, falling back across
+// the rest — matching the standard dialer's behavior over multiple resolved
+// addresses while every dialed IP stays policy-validated.
+func dialEach(ctx context.Context, baseDial func(context.Context, string, string) (net.Conn, error), network string, addrs []string) (net.Conn, error) {
+	var lastErr error
+	for _, addr := range addrs {
+		conn, err := baseDial(ctx, network, addr)
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+	}
+	return nil, lastErr
+}
+
+// newTarballClient returns an HTTP client that enforces the destination
+// policy on every connection, including redirect targets, so a malicious or
+// compromised URL cannot make the scanner host reach internal destinations.
+// The policy check and the connection use the same resolved IP, closing the
+// DNS-rebinding window between validation and dial.
+func newTarballClient() *http.Client {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	baseDial := tr.DialContext
+	if baseDial == nil {
+		baseDial = (&net.Dialer{}).DialContext
+	}
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, fmt.Errorf("tarball: invalid dial address %q: %w", addr, err)
+		}
+		addrs, err := validatedDialAddrs(host, port)
+		if err != nil {
+			return nil, err
+		}
+		return dialEach(ctx, baseDial, network, addrs)
+	}
+	return &http.Client{Timeout: 30 * time.Second, Transport: tr}
+}
+
+const (
+	defaultMaxDownloadBytes  = 50 << 20 // 50 MiB compressed download
+	defaultMaxArchiveEntries = 5000
+)
+
+// envIntLimit reads a positive integer budget from name, falling back to def.
+func envIntLimit(name string, def int) int {
+	if s := os.Getenv(name); s != "" {
+		if n, err := strconv.Atoi(s); err == nil && n > 0 {
+			return n
+		}
+	}
+	return def
+}
+
+// maxDownloadBytes caps the compressed archive download size.
+func maxDownloadBytes() int {
+	return envIntLimit("HONEYBADGER_MAX_ARCHIVE_BYTES", defaultMaxDownloadBytes)
+}
+
+// maxArchiveEntries caps the number of entries an archive may contain.
+func maxArchiveEntries() int {
+	return envIntLimit("HONEYBADGER_MAX_ARCHIVE_ENTRIES", defaultMaxArchiveEntries)
+}
+
+// archiveTotalLimit resolves the total expanded-content budget: the
+// HONEYBADGER_MAX_EXPANDED_BYTES override wins when set, otherwise the
+// package-level default (which tests may lower) applies.
+func archiveTotalLimit() int64 {
+	if v := envIntLimit("HONEYBADGER_MAX_EXPANDED_BYTES", 0); v > 0 {
+		return int64(v)
+	}
+	return maxArchiveTotalBytes
 }
