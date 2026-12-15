@@ -126,10 +126,10 @@ func Redact(s string, maxLen int) string {
 
 // maskLongRuns replaces alphanumeric runs of 30 characters or more with
 // asterisks, keeping the first 4 and last 4 characters of each run.
-// Pure-hex runs are left intact: at that length they are almost always
-// git SHAs, content digests, or checksums rather than credentials, and
-// masking them needlessly degrades the audit trail. Detected secrets are
-// redacted by exact span before this runs regardless of shape.
+// Pure-hex runs are exempt only when preceded by a SHA/digest context
+// marker (e.g. "sha256:", "commit "); bare hex runs are masked because
+// hex-encoded API keys share the shape of commit SHAs and digests.
+// Detected secrets are redacted by exact span before this runs regardless.
 func maskLongRuns(s string) string {
 	result := []byte(s)
 	i := 0
@@ -140,7 +140,8 @@ func maskLongRuns(s string) string {
 			i++
 		}
 		runLen := i - start
-		if runLen >= 30 && !isHexRun(result[start:i]) {
+		hexExempt := isHexRun(result[start:i]) && hasSHAContext(result[:start])
+		if runLen >= 30 && !hexExempt {
 			// Replace middle with asterisks, keep first 4 and last 4
 			keep := 4
 			replaced := make([]byte, 0, len(result))
@@ -170,6 +171,31 @@ func isHexRun(b []byte) bool {
 		}
 	}
 	return true
+}
+
+// shaContextMarkers are suffixes of the text preceding a hex run that
+// identify it as a labeled SHA/digest rather than a bare credential-shaped
+// token. Matched case-insensitively after trimming separators.
+var shaContextMarkers = []string{
+	"sha256", "sha-256", "sha512", "sha-512", "sha256sum", "sha1", "sha-1", "sha1sum",
+	"sha", "hash", "digest", "checksum", "commit", "integrity",
+}
+
+// hasSHAContext reports whether b ends with a SHA/digest context marker,
+// allowing whitespace and separators between the marker and the value.
+func hasSHAContext(b []byte) bool {
+	const lookback = 24
+	lo := len(b) - lookback
+	if lo < 0 {
+		lo = 0
+	}
+	pre := strings.TrimRight(strings.ToLower(string(b[lo:])), " \t\n\r='\"`([{<:,")
+	for _, m := range shaContextMarkers {
+		if strings.HasSuffix(pre, m) {
+			return true
+		}
+	}
+	return false
 }
 
 // EditDistance computes the Levenshtein distance between two strings.

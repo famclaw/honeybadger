@@ -150,15 +150,22 @@ func TestSanitizeSecrets(t *testing.T) {
 			wantOmits:    nil,
 		},
 		{
-			name: "preserves pure-hex runs (commit SHAs, digests)",
-			text: "fixed in abc123def4567890abc123def4567890abc123def and sha256:" +
+			name: "preserves labeled hex runs (commit SHA, sha256 digest)",
+			text: "commit abc123def4567890abc123def4567890abc123def and sha256:" +
 				"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
 			spans:        nil,
 			wantContains: []string{"abc123def4567890abc123def4567890abc123def", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"},
 			wantOmits:    nil,
 		},
 		{
-			name:         "still masks non-hex long runs even when hex runs are present",
+			name:         "masks bare hex runs (possible hex-encoded keys)",
+			text:         "token abc123def4567890abc123def4567890abc123def found",
+			spans:        nil,
+			wantContains: []string{"token", "found", "*"},
+			wantOmits:    []string{"abc123def4567890abc123def4567890abc123def"},
+		},
+		{
+			name:         "still masks non-hex long runs even when labeled hex runs are present",
 			text:         "run " + longRun + " sha abc123def4567890abc123def4567890abc123def",
 			spans:        nil,
 			wantContains: []string{"*", "abc123def4567890abc123def4567890abc123def"},
