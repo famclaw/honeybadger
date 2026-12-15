@@ -767,3 +767,72 @@ func TestGitHubNearResetSuccessDoesNotAbortScan(t *testing.T) {
 		t.Errorf("near-reset success should not report quota exhaustion:\n%s", allWarningsText(repo))
 	}
 }
+
+// TestHasSecurityMDOnlyWhenFetched verifies Repo.HasSecurityMD reflects only
+// files whose content was actually fetched, not files merely enumerated in
+// the tree. When quota stops at the SECURITY.MD candidate the flag must stay
+// false, so downstream scanners are not told SECURITY.MD exists without its
+// content ever having been read.
+func TestHasSecurityMDOnlyWhenFetched(t *testing.T) {
+	t.Run("quota stop at SECURITY.MD candidate", func(t *testing.T) {
+		srv, s := newQuotaTestServer(t, 0)
+		s.mu.Lock()
+		s.treePaths = []string{"SECURITY.MD", "a.go", "b.go"}
+		s.mu.Unlock()
+
+		repo, err := (&GitHubFetcher{BaseURL: srv.URL}).Fetch(context.Background(), "https://github.com/test-owner/test-repo", FetchOptions{})
+		if err != nil {
+			t.Fatalf("Fetch failed: %v", err)
+		}
+		if repo.Health.HasSecurityMD {
+			t.Error("HasSecurityMD=true but SECURITY.MD was never fetched (quota stop at candidate)")
+		}
+	})
+	t.Run("successful fetch sets flag", func(t *testing.T) {
+		srv, s := newQuotaTestServer(t, 100)
+		s.mu.Lock()
+		s.treePaths = []string{"SECURITY.MD", "a.go", "b.go"}
+		s.mu.Unlock()
+
+		repo, err := (&GitHubFetcher{BaseURL: srv.URL}).Fetch(context.Background(), "https://github.com/test-owner/test-repo", FetchOptions{})
+		if err != nil {
+			t.Fatalf("Fetch failed: %v", err)
+		}
+		if !repo.Health.HasSecurityMD {
+			t.Error("HasSecurityMD=false after SECURITY.MD content was fetched successfully")
+		}
+	})
+}
+
+// TestPruneStaleCacheSkipsRecentCommitDirs verifies pruning other commits
+// never deletes a recently written commit dir: a concurrent scan of the same
+// repo may be actively writing its own commit dir, and deleting it
+// mid-flight would turn that run's cache writes into spurious github-cache
+// coverage warnings. Only commit dirs older than the retention TTL are
+// pruned; the TTL sweep bounds the cache overall.
+func TestPruneStaleCacheSkipsRecentCommitDirs(t *testing.T) {
+	cacheDir := t.TempDir()
+	if err := storeCachedFile(cacheDir, "o", "r", "inflight", "f.go", []byte("package inflight\n")); err != nil {
+		t.Fatalf("seed in-flight entry: %v", err)
+	}
+	if err := storeCachedFile(cacheDir, "o", "r", "abandoned", "f.go", []byte("package abandoned\n")); err != nil {
+		t.Fatalf("seed abandoned entry: %v", err)
+	}
+	abandonedDir := filepath.Join(cacheDir, "github", cacheEncode("o"), cacheEncode("r"), cacheEncode("abandoned"))
+	old := time.Now().Add(-8 * 24 * time.Hour)
+	if err := os.Chtimes(abandonedDir, old, old); err != nil {
+		t.Fatalf("age abandoned dir: %v", err)
+	}
+	if err := os.Chtimes(cachedFilePath(cacheDir, "o", "r", "abandoned", "f.go"), old, old); err != nil {
+		t.Fatalf("age abandoned file: %v", err)
+	}
+
+	pruneStaleCache(cacheDir, "o", "r", "current")
+
+	if _, err := loadCachedFile(cacheDir, "o", "r", "inflight", "f.go"); err != nil {
+		t.Errorf("recent in-flight commit dir was pruned by a concurrent run's completion: %v", err)
+	}
+	if _, err := os.Stat(cachedFilePath(cacheDir, "o", "r", "abandoned", "f.go")); !os.IsNotExist(err) {
+		t.Error("abandoned commit dir older than the retention TTL survived pruning")
+	}
+}

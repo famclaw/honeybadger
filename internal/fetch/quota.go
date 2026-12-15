@@ -209,8 +209,13 @@ func storeCachedFile(cacheDir, owner, repo, sha, path string, content []byte) er
 	return os.Rename(tmpName, p)
 }
 
-// pruneStaleCache removes cache entries for other commits of the same repo so
-// a long-lived cache stays bounded to the most recent fully fetched commit.
+// pruneStaleCache removes cache entries for other commits of the same repo
+// that are older than the retention TTL, so a long-lived cache stays bounded.
+// Recently written commit dirs are left alone: a concurrent scan of the same
+// repo may be actively writing its own commit dir, and deleting it
+// mid-flight would turn that run's cache writes into spurious github-cache
+// coverage warnings. The TTL sweep (pruneExpiredCache) bounds the cache
+// overall, so retention is not lost by skipping recent dirs.
 func pruneStaleCache(cacheDir, owner, repo, sha string) {
 	dir := filepath.Join(cacheDir, "github", cacheEncode(owner), cacheEncode(repo))
 	entries, err := os.ReadDir(dir)
@@ -218,12 +223,12 @@ func pruneStaleCache(cacheDir, owner, repo, sha string) {
 		return
 	}
 	keep := cacheEncode(sha)
+	cutoff := time.Now().Add(-cacheEntryTTL)
 	for _, e := range entries {
-		if e.IsDir() && e.Name() != keep {
-			os.RemoveAll(filepath.Join(dir, e.Name()))
+		if !e.IsDir() {
 			continue
 		}
-		if e.IsDir() {
+		if e.Name() == keep {
 			// Drop temp debris left by an interrupted atomic write inside the
 			// kept commit dir.
 			kept, err := os.ReadDir(filepath.Join(dir, e.Name()))
@@ -235,6 +240,14 @@ func pruneStaleCache(cacheDir, owner, repo, sha string) {
 					os.Remove(filepath.Join(dir, e.Name(), f.Name()))
 				}
 			}
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		if info.ModTime().Before(cutoff) {
+			os.RemoveAll(filepath.Join(dir, e.Name()))
 		}
 	}
 }

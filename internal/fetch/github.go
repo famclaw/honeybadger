@@ -200,9 +200,6 @@ func (g *GitHubFetcher) Fetch(ctx context.Context, url string, opts FetchOptions
 	quotaStop := false
 	for _, cand := range candidates {
 		path := cand.path
-		if strings.ToUpper(filepath.Base(path)) == "SECURITY.MD" {
-			hasSecurityMD = true
-		}
 		if cacheEnabled {
 			if cached, err := loadCachedFile(cacheDir, owner, repoName, sha, path); err == nil {
 				// Fail-closed cache trust: a hit is used only when it matches
@@ -213,6 +210,9 @@ func (g *GitHubFetcher) Fetch(ctx context.Context, url string, opts FetchOptions
 				// as clean.
 				if cand.sha != "" && gitBlobSHA(cached) == cand.sha {
 					repo.Files[path] = cached
+					if isSecurityMDPath(path) {
+						hasSecurityMD = true
+					}
 					continue
 				}
 				os.Remove(cachedFilePath(cacheDir, owner, repoName, sha, path))
@@ -263,6 +263,12 @@ func (g *GitHubFetcher) Fetch(ctx context.Context, url string, opts FetchOptions
 			continue
 		}
 		repo.Files[path] = content
+		// The SECURITY.MD signal is tied to content actually obtained: a
+		// quota stop, fetch failure, or size-cap rejection must not report
+		// the file as present when it was never read.
+		if isSecurityMDPath(path) {
+			hasSecurityMD = true
+		}
 		if cacheEnabled {
 			if err := storeCachedFile(cacheDir, owner, repoName, sha, path, content); err != nil {
 				repo.CoverageWarnings = append(repo.CoverageWarnings, CoverageWarning{
@@ -621,6 +627,12 @@ func parseGitHubURL(url string) (owner, repo string, err error) {
 		return "", "", fmt.Errorf("invalid GitHub URL %q: expected owner/repo", url)
 	}
 	return parts[0], parts[1], nil
+}
+
+// isSecurityMDPath reports whether path names a SECURITY.MD file, matched
+// case-insensitively on the base name.
+func isSecurityMDPath(path string) bool {
+	return strings.ToUpper(filepath.Base(path)) == "SECURITY.MD"
 }
 
 // isBinaryExtension returns true if the file extension suggests a binary file.
