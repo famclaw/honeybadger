@@ -214,8 +214,11 @@ func storeCachedFile(cacheDir, owner, repo, sha, path string, content []byte) er
 // Recently written commit dirs are left alone: a concurrent scan of the same
 // repo may be actively writing its own commit dir, and deleting it
 // mid-flight would turn that run's cache writes into spurious github-cache
-// coverage warnings. The TTL sweep (pruneExpiredCache) bounds the cache
-// overall, so retention is not lost by skipping recent dirs.
+// coverage warnings. Temp debris inside the kept commit dir is only removed
+// once it is older than the TTL, for the same reason: fresh .tmp-* files may
+// belong to an in-flight atomic write by a concurrent run. The TTL sweep
+// (pruneExpiredCache) bounds the cache overall, so retention is not lost by
+// skipping recent dirs.
 func pruneStaleCache(cacheDir, owner, repo, sha string) {
 	dir := filepath.Join(cacheDir, "github", cacheEncode(owner), cacheEncode(repo))
 	entries, err := os.ReadDir(dir)
@@ -230,13 +233,24 @@ func pruneStaleCache(cacheDir, owner, repo, sha string) {
 		}
 		if e.Name() == keep {
 			// Drop temp debris left by an interrupted atomic write inside the
-			// kept commit dir.
+			// kept commit dir — but only debris older than the retention TTL.
+			// A concurrent scan of the same repo/commit may be mid-write: its
+			// fresh .tmp-* file must survive until os.Rename completes, or the
+			// rename fails with ENOENT and the run emits a spurious github-cache
+			// coverage warning.
 			kept, err := os.ReadDir(filepath.Join(dir, e.Name()))
 			if err != nil {
 				continue
 			}
 			for _, f := range kept {
-				if !f.IsDir() && strings.HasPrefix(f.Name(), ".tmp-") {
+				if f.IsDir() || !strings.HasPrefix(f.Name(), ".tmp-") {
+					continue
+				}
+				finfo, err := f.Info()
+				if err != nil {
+					continue
+				}
+				if finfo.ModTime().Before(cutoff) {
 					os.Remove(filepath.Join(dir, e.Name(), f.Name()))
 				}
 			}
