@@ -3,7 +3,7 @@ module github.com/famclaw/honeybadger
 go 1.26.4
 
 require (
-	github.com/mark3labs/mcp-go v1.8.0
+	github.com/mark3labs/mcp-go v1.10.0
 	github.com/zricethezav/gitleaks/v8 v8.30.1
 	gopkg.in/yaml.v3 v3.0.1
 )
@@ -77,5 +77,6 @@ require (
 	golang.org/x/sync v0.21.0 // indirect
 	golang.org/x/sys v0.46.0 // indirect
 	golang.org/x/text v0.38.0 // indirect
+	golang.org/x/time v0.14.0 // indirect
 	gopkg.in/ini.v1 v1.67.0 // indirect
 )
