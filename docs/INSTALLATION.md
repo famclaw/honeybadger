@@ -6,7 +6,7 @@ PicoClaw, or NanoBot.
 ## Prerequisites
 
 ```bash
-# Install HoneyBadger binary (requires Go 1.26.4+)
+# Install HoneyBadger binary (requires Go 1.27.5+)
 go install github.com/famclaw/honeybadger/cmd/honeybadger@latest
 
 # Verify
@@ -100,7 +100,7 @@ the container via `agents.defaults.sandbox.docker.setupCommand`:
 Or use a custom image with HoneyBadger pre-installed:
 
 ```dockerfile
-FROM golang:1.26-alpine AS builder
+FROM golang:1.27.5-alpine AS builder
 RUN go install github.com/famclaw/honeybadger/cmd/honeybadger@latest
 
 FROM ubuntu:24.04

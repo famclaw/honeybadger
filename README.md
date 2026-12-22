@@ -15,7 +15,7 @@ HoneyBadger performs static analysis only -- it reads source code and metadata b
 
 ## Install
 
-    # Go install (requires Go 1.26.4+)
+    # Go install (requires Go 1.27.5+)
     go install github.com/famclaw/honeybadger/cmd/honeybadger@latest
 
     # Binary download (Linux amd64)
