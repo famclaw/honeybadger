@@ -110,8 +110,9 @@ Configure HoneyBadger per-project in `.mcp.json`:
 }
 ```
 
-Note: `HONEYBADGER_LLM` takes a base URL without a `/v1` path — the binary
-appends `/v1/chat/completions` itself.
+Note: `HONEYBADGER_LLM` accepts a base URL (`http://localhost:11434`), a base
+URL with `/v1` (`http://localhost:11434/v1`), or the full
+`/v1/chat/completions` path — the binary completes the path as needed.
 
 ## Pre-install hook
 
@@ -206,7 +207,7 @@ Register in `.claude/settings.json`:
 export GITHUB_TOKEN=your_token_here
 
 # LLM endpoint for security analysis.
-# Base URL only — the binary appends /v1/chat/completions itself.
+# Base URL, base URL + /v1, or full /v1/chat/completions path all accepted.
 export HONEYBADGER_LLM=http://localhost:11434
 export HONEYBADGER_LLM_KEY=your_api_key   # omit for local Ollama
 export HONEYBADGER_LLM_MODEL=llama3.1:8b

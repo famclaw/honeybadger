@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -136,6 +137,65 @@ func TestCallLLMWithMock(t *testing.T) {
 	}
 	if verdict.KeyFinding != "net/http dial in init()" {
 		t.Errorf("unexpected key_finding: %s", verdict.KeyFinding)
+	}
+}
+
+// Regression for issue #82 (minor, related): --llm documented no accepted
+// endpoint shape, and a common OpenAI-compatible gateway URL ending in /v1
+// produced "llm response status 404" because /v1/chat/completions was
+// appended unconditionally. Every accepted shape must resolve to the same
+// request path.
+func TestCallLLMEndpointNormalization(t *testing.T) {
+	cannedResp := map[string]any{
+		"choices": []map[string]any{
+			{"message": map[string]string{"content": `{"verdict":"PASS","reasoning":"ok","key_finding":null}`}},
+		},
+	}
+	var (
+		mu      sync.Mutex
+		gotPath string
+	)
+	setPath := func(p string) {
+		mu.Lock()
+		gotPath = p
+		mu.Unlock()
+	}
+	getPath := func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		return gotPath
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		setPath(r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(cannedResp)
+	}))
+	defer server.Close()
+
+	tests := []struct {
+		name     string
+		endpoint string
+	}{
+		{"base URL", server.URL},
+		{"base URL with trailing slash", server.URL + "/"},
+		{"base URL with /v1", server.URL + "/v1"},
+		{"base URL with /v1 and trailing slash", server.URL + "/v1/"},
+		{"full chat completions path", server.URL + "/v1/chat/completions"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			setPath("")
+			verdict, err := CallLLM(context.Background(), "test prompt", tc.endpoint, "", "test-model")
+			if err != nil {
+				t.Fatalf("CallLLM(%q) error: %v", tc.endpoint, err)
+			}
+			if verdict == nil || verdict.Verdict != "PASS" {
+				t.Fatalf("expected PASS verdict, got %+v", verdict)
+			}
+			if p := getPath(); p != "/v1/chat/completions" {
+				t.Errorf("request path = %q, want %q", p, "/v1/chat/completions")
+			}
+		})
 	}
 }
 

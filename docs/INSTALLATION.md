@@ -116,6 +116,7 @@ Set these environment variables to improve scan quality:
 export GITHUB_TOKEN=your_token_here
 
 # Use a specific LLM endpoint for security analysis
+# (base URL, base URL + /v1, or full /v1/chat/completions path all accepted)
 export HONEYBADGER_LLM=http://localhost:11434/v1
 ```
 
