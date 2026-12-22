@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -224,18 +225,24 @@ func buildSourceBlock(repo *fetch.Repo, findings []scan.Finding, budget int) str
 	return buf.String()
 }
 
+// apiVersionSuffix matches a trailing OpenAI-style API version path segment
+// ("/v1", "/v2", "/v10", ...). Any such suffix means the caller already
+// supplied the version prefix, so only "/chat/completions" is appended.
+var apiVersionSuffix = regexp.MustCompile(`/v[0-9]+$`)
+
 // chatCompletionsURL resolves an OpenAI-compatible endpoint to the full chat
 // completions path. It accepts a base URL ("http://host:4001"), a base URL
-// with an API-version suffix ("http://host:4001/v1"), or the full path
-// ("http://host:4001/v1/chat/completions"). Previously "/v1/chat/completions"
-// was appended unconditionally, so a "/v1"-suffixed endpoint produced a 404
-// (issue #82, minor related item).
+// with an API-version suffix ("http://host:4001/v1" or "/v2"), or the full
+// path ("http://host:4001/v1/chat/completions"). Previously
+// "/v1/chat/completions" was appended unconditionally, so a version-suffixed
+// endpoint produced a 404 (issue #82, minor related item; generalized beyond
+// the literal "/v1" per review on PR #139).
 func chatCompletionsURL(endpoint string) string {
 	u := strings.TrimRight(endpoint, "/")
 	switch {
 	case strings.HasSuffix(u, "/chat/completions"):
 		return u
-	case strings.HasSuffix(u, "/v1"):
+	case apiVersionSuffix.MatchString(u):
 		return u + "/chat/completions"
 	default:
 		return u + "/v1/chat/completions"

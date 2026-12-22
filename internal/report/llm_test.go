@@ -175,12 +175,18 @@ func TestCallLLMEndpointNormalization(t *testing.T) {
 	tests := []struct {
 		name     string
 		endpoint string
+		wantPath string
 	}{
-		{"base URL", server.URL},
-		{"base URL with trailing slash", server.URL + "/"},
-		{"base URL with /v1", server.URL + "/v1"},
-		{"base URL with /v1 and trailing slash", server.URL + "/v1/"},
-		{"full chat completions path", server.URL + "/v1/chat/completions"},
+		{"base URL", server.URL, "/v1/chat/completions"},
+		{"base URL with trailing slash", server.URL + "/", "/v1/chat/completions"},
+		{"base URL with /v1", server.URL + "/v1", "/v1/chat/completions"},
+		{"base URL with /v1 and trailing slash", server.URL + "/v1/", "/v1/chat/completions"},
+		{"full chat completions path", server.URL + "/v1/chat/completions", "/v1/chat/completions"},
+		// Reviewer finding on PR #139: version segments other than /v1 must
+		// also be recognized, or the gateway 404s on /vN/v1/chat/completions.
+		{"base URL with /v2", server.URL + "/v2", "/v2/chat/completions"},
+		{"base URL with /v3", server.URL + "/v3", "/v3/chat/completions"},
+		{"base URL with /v10", server.URL + "/v10", "/v10/chat/completions"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -192,8 +198,8 @@ func TestCallLLMEndpointNormalization(t *testing.T) {
 			if verdict == nil || verdict.Verdict != "PASS" {
 				t.Fatalf("expected PASS verdict, got %+v", verdict)
 			}
-			if p := getPath(); p != "/v1/chat/completions" {
-				t.Errorf("request path = %q, want %q", p, "/v1/chat/completions")
+			if p := getPath(); p != tc.wantPath {
+				t.Errorf("request path = %q, want %q", p, tc.wantPath)
 			}
 		})
 	}
