@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -224,6 +225,30 @@ func buildSourceBlock(repo *fetch.Repo, findings []scan.Finding, budget int) str
 	return buf.String()
 }
 
+// apiVersionSuffix matches a trailing OpenAI-style API version path segment
+// ("/v1", "/v2", "/v10", ...). Any such suffix means the caller already
+// supplied the version prefix, so only "/chat/completions" is appended.
+var apiVersionSuffix = regexp.MustCompile(`/v[0-9]+$`)
+
+// chatCompletionsURL resolves an OpenAI-compatible endpoint to the full chat
+// completions path. It accepts a base URL ("http://host:4001"), a base URL
+// with an API-version suffix ("http://host:4001/v1" or "/v2"), or the full
+// path ("http://host:4001/v1/chat/completions"). Previously
+// "/v1/chat/completions" was appended unconditionally, so a version-suffixed
+// endpoint produced a 404 (issue #82, minor related item; generalized beyond
+// the literal "/v1" per review on PR #139).
+func chatCompletionsURL(endpoint string) string {
+	u := strings.TrimRight(endpoint, "/")
+	switch {
+	case strings.HasSuffix(u, "/chat/completions"):
+		return u
+	case apiVersionSuffix.MatchString(u):
+		return u + "/chat/completions"
+	default:
+		return u + "/v1/chat/completions"
+	}
+}
+
 // CallLLM sends the prompt to the configured LLM endpoint and parses the verdict.
 func CallLLM(ctx context.Context, prompt string, endpoint, apiKey, model string) (*LLMVerdict, error) {
 	if endpoint == "" {
@@ -244,7 +269,7 @@ func CallLLM(ctx context.Context, prompt string, endpoint, apiKey, model string)
 		return nil, fmt.Errorf("llm request marshal: %w", err)
 	}
 
-	url := strings.TrimRight(endpoint, "/") + "/v1/chat/completions"
+	url := chatCompletionsURL(endpoint)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(bodyBytes))
 	if err != nil {
 		return nil, fmt.Errorf("llm request create: %w", err)

@@ -39,7 +39,7 @@ func main() {
 	// Define flags
 	paranoia := flag.String("paranoia", "family", "paranoia level: off|minimal|family|strict|paranoid")
 	format := flag.String("format", "ndjson", "output format: ndjson|text")
-	llm := flag.String("llm", llmEndpoint, "LLM endpoint override")
+	llm := flag.String("llm", llmEndpoint, "LLM endpoint override (OpenAI-compatible: base URL, base URL + /v1, or full /v1/chat/completions path)")
 	db := flag.String("db", "", "JSONL path for audit trail (one JSON record per scan)")
 	installedSHA := flag.String("installed-sha", "", "installed commit SHA")
 	installedToolHash := flag.String("installed-tool-hash", "", "installed tool hash")

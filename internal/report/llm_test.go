@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -136,6 +137,71 @@ func TestCallLLMWithMock(t *testing.T) {
 	}
 	if verdict.KeyFinding != "net/http dial in init()" {
 		t.Errorf("unexpected key_finding: %s", verdict.KeyFinding)
+	}
+}
+
+// Regression for issue #82 (minor, related): --llm documented no accepted
+// endpoint shape, and a common OpenAI-compatible gateway URL ending in /v1
+// produced "llm response status 404" because /v1/chat/completions was
+// appended unconditionally. Every accepted shape must resolve to the same
+// request path.
+func TestCallLLMEndpointNormalization(t *testing.T) {
+	cannedResp := map[string]any{
+		"choices": []map[string]any{
+			{"message": map[string]string{"content": `{"verdict":"PASS","reasoning":"ok","key_finding":null}`}},
+		},
+	}
+	var (
+		mu      sync.Mutex
+		gotPath string
+	)
+	setPath := func(p string) {
+		mu.Lock()
+		gotPath = p
+		mu.Unlock()
+	}
+	getPath := func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		return gotPath
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		setPath(r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(cannedResp)
+	}))
+	defer server.Close()
+
+	tests := []struct {
+		name     string
+		endpoint string
+		wantPath string
+	}{
+		{"base URL", server.URL, "/v1/chat/completions"},
+		{"base URL with trailing slash", server.URL + "/", "/v1/chat/completions"},
+		{"base URL with /v1", server.URL + "/v1", "/v1/chat/completions"},
+		{"base URL with /v1 and trailing slash", server.URL + "/v1/", "/v1/chat/completions"},
+		{"full chat completions path", server.URL + "/v1/chat/completions", "/v1/chat/completions"},
+		// Reviewer finding on PR #139: version segments other than /v1 must
+		// also be recognized, or the gateway 404s on /vN/v1/chat/completions.
+		{"base URL with /v2", server.URL + "/v2", "/v2/chat/completions"},
+		{"base URL with /v3", server.URL + "/v3", "/v3/chat/completions"},
+		{"base URL with /v10", server.URL + "/v10", "/v10/chat/completions"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			setPath("")
+			verdict, err := CallLLM(context.Background(), "test prompt", tc.endpoint, "", "test-model")
+			if err != nil {
+				t.Fatalf("CallLLM(%q) error: %v", tc.endpoint, err)
+			}
+			if verdict == nil || verdict.Verdict != "PASS" {
+				t.Fatalf("expected PASS verdict, got %+v", verdict)
+			}
+			if p := getPath(); p != tc.wantPath {
+				t.Errorf("request path = %q, want %q", p, tc.wantPath)
+			}
+		})
 	}
 }
 

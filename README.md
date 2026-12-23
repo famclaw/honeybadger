@@ -54,7 +54,7 @@ Verify downloads: see [SECURITY.md](SECURITY.md).
     Flags:
       --paranoia string      off|minimal|family|strict|paranoid (default: family)
       --format string        ndjson|text|sarif (default: ndjson)
-      --llm string           LLM endpoint override
+      --llm string           LLM endpoint override (base URL, base URL + /v1, or full /v1/chat/completions path)
       --db string            JSONL path for audit trail (one JSON record per scan)
       --installed-sha string SHA256 of installed version
       --installed-tool-hash  SHA256 of installed MCP tool definitions
