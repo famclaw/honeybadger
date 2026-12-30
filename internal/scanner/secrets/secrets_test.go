@@ -109,6 +109,89 @@ func runSecretsScanner(t *testing.T, repo *fetch.Repo) []scan.Finding {
 	return findings
 }
 
+// TestRunSecrets_PinFileDigestsNotHigh is the regression test for issue #142
+// pattern 1: pin/checksum/snapshot/lock files carry content pins (SHA-256
+// digests, snapshot tokens), not credentials. Generic high-entropy hits there
+// must not be HIGH/FAIL, while a real API key in ordinary code still is.
+func TestRunSecrets_PinFileDigestsNotHigh(t *testing.T) {
+	// Build fake values at runtime — these are NOT real secrets.
+	fakeHex64 := fakeSecret(strings.Repeat("a1b2c3d4e5f60718", 4)) // 64 hex chars
+	fakeHex40 := fakeSecret(strings.Repeat("a1b2c3d4e5", 4))       // 40 hex chars
+	fakeSnapshotToken := fakeSecret("tpbt1_", "VFBCVAEB", "sxiADk5zZUMBAAIEAAAAAGR2Rn8")
+	fakeRealKey := fakeSecret("sk-prod-", "a1b2c3d4e5f6g7h8i9j0k1l2m3n4")
+
+	tests := []struct {
+		name       string
+		file       string
+		content    string
+		wantHigh   bool // expect at least one HIGH-or-above finding
+		wantMaxSev string
+	}{
+		{
+			name:       "64-char hex digest in pins.json is not HIGH",
+			file:       "snapshots/app.pins.json",
+			content:    `{"token": "` + fakeHex64 + `"}`,
+			wantHigh:   false,
+			wantMaxSev: "INFO",
+		},
+		{
+			name:       "40-char hex digest in checksums.json is not HIGH",
+			file:       "dist/checksums.json",
+			content:    `{"digest": "` + fakeHex40 + `"}`,
+			wantHigh:   false,
+			wantMaxSev: "INFO",
+		},
+		{
+			name:       "snapshot token in tear.pins.json is not HIGH",
+			file:       "tear.pins.json",
+			content:    `{"token": "` + fakeSnapshotToken + `"}`,
+			wantHigh:   false,
+			wantMaxSev: "INFO",
+		},
+		{
+			name:       "real API key in ordinary config file is still HIGH",
+			file:       "config.go",
+			content:    `const apiKey = "` + fakeRealKey + `"`,
+			wantHigh:   true,
+			wantMaxSev: "HIGH",
+		},
+		{
+			name:       "AWS key in pins file keeps CRITICAL severity",
+			file:       "snapshots/aws.pins.json",
+			content:    `{"token": "` + fakeSecret("AKIA", "R7MYB2VN", "KCZW3Q5X") + `"}`,
+			wantHigh:   true,
+			wantMaxSev: "CRITICAL",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			repo := &fetch.Repo{
+				URL:      "https://github.com/test/test",
+				Owner:    "test",
+				Name:     "test",
+				Platform: "github",
+				Files:    map[string][]byte{tt.file: []byte(tt.content)},
+			}
+			findings := runSecretsScanner(t, repo)
+
+			maxRank := 0
+			for _, f := range findings {
+				if r := scan.SeverityRank(f.Severity); r > maxRank {
+					maxRank = r
+				}
+			}
+			highFound := maxRank >= scan.SeverityRank("HIGH")
+			if highFound != tt.wantHigh {
+				t.Errorf("high-or-above finding = %v, want %v (findings: %+v)", highFound, tt.wantHigh, findings)
+			}
+			if tt.wantMaxSev != "" && maxRank > scan.SeverityRank(tt.wantMaxSev) {
+				t.Errorf("max severity rank %d exceeds %q (findings: %+v)", maxRank, tt.wantMaxSev, findings)
+			}
+		})
+	}
+}
+
 func TestRunSecrets(t *testing.T) {
 	// Build fake credentials at runtime — these are NOT real secrets.
 	// Split to prevent GitHub push protection from flagging them.

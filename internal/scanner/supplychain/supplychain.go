@@ -99,9 +99,19 @@ func Run(ctx context.Context, repo *fetch.Repo, opts scan.Options, out chan<- sc
 					continue
 				}
 				if p.re.MatchString(line) {
+					sev := p.severity
+					// A static module reference (import from, require,
+					// include_str!/include_bytes!, new URL(…, import.meta.url))
+					// names a relative path at build time — it is not a runtime
+					// path traversal. Downgrade to INFO: annotated, never
+					// verdict-escalating. Runtime reads (fs.readFile, open) keep
+					// the rule's severity.
+					if p.ruleID == "sc-path-traversal" && isStaticModuleRef(line) {
+						sev = scan.SevInfo
+					}
 					out <- scan.Finding{
 						Type:        "finding",
-						Severity:    p.severity,
+						Severity:    sev,
 						Check:       "supplychain",
 						RuleID:      p.ruleID,
 						MoreInfoURL: p.moreInfoURL,
@@ -118,6 +128,29 @@ func Run(ctx context.Context, repo *fetch.Repo, opts scan.Options, out chan<- sc
 
 	// Typosquat detection using dictionary rules.
 	checkTyposquatsWithDictRules(repo, out, dictRules)
+}
+
+// staticModuleRefPatterns match static module references that name a relative
+// path at build time: ES import/export … from "../…", bare import "../…",
+// require("../…"), Rust include_str!/include_bytes!("../…"), and
+// new URL("../…", import.meta.url). These are not runtime path traversals.
+var staticModuleRefPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`\b(?:import|export)\b[^\n]*?\bfrom\s*['"]\.\./`),
+	regexp.MustCompile(`\bimport\s*['"]\.\./`),
+	regexp.MustCompile(`\brequire\s*\(\s*['"]\.\./`),
+	regexp.MustCompile(`\binclude_(?:str|bytes)!\s*\(\s*['"]\.\./`),
+	regexp.MustCompile(`\bnew\s+URL\s*\(\s*['"]\.\./[^'"]*['"]\s*,\s*import\.meta\.url`),
+}
+
+// isStaticModuleRef reports whether the line is a static module reference
+// rather than a runtime path traversal.
+func isStaticModuleRef(line string) bool {
+	for _, re := range staticModuleRefPatterns {
+		if re.MatchString(line) {
+			return true
+		}
+	}
+	return false
 }
 
 // checkTyposquatsWithDictRules parses dependency names from package.json and requirements.txt

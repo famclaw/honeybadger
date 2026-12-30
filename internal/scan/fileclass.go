@@ -224,12 +224,13 @@ func isCommentLineWithStyle(content []byte, lineNumber int, style CommentStyle) 
 // testDirSegments are path segments that mark a file as test material.
 var testDirSegments = map[string]bool{
 	"testdata": true, "testfixture": true, "testfixtures": true,
-	"__tests__": true, "__mocks__": true,
+	"__tests__": true, "__mocks__": true, "tests": true,
 }
 
 // docExts are file extensions treated as documentation/prose.
 var docExts = map[string]bool{
 	".md": true, ".markdown": true, ".rst": true, ".txt": true, ".adoc": true,
+	".ipynb": true,
 }
 
 // docBasenames are extensionless files treated as documentation.

@@ -2,6 +2,7 @@ package secrets
 
 import (
 	"context"
+	"path"
 	"strings"
 
 	"github.com/famclaw/honeybadger/internal/fetch"
@@ -71,6 +72,15 @@ func convertFinding(gf report.Finding, relPath string) (scan.Finding, bool) {
 		sev = reduceSeverity(sev)
 	}
 
+	// Pin/checksum/snapshot/lock files carry content pins (digests, snapshot
+	// tokens), not credentials. A generic high-entropy hit there is downgraded
+	// to INFO: still reported and annotated, never verdict-escalating.
+	// Provider-specific rules (AWS, Stripe, …) keep their severity — a real
+	// leaked key in a pins file is still a leak.
+	if sev != scan.SevInfo && isGenericKeyFinding(gf) && isPinOrChecksumFile(relPath) {
+		sev = scan.SevInfo
+	}
+
 	// Remove the detector's exact spans from the line before building the
 	// snippet, so a detected credential can never appear in emitted output
 	// even when it consists of runs shorter than Redact's 30-char heuristic.
@@ -131,6 +141,38 @@ func isTestFile(path string) bool {
 	lower := strings.ToLower(path)
 	for _, seg := range []string{"testdata/", "test/", "fixtures/", "testdata\\", "test\\", "fixtures\\"} {
 		if strings.Contains(lower, seg) {
+			return true
+		}
+	}
+	return false
+}
+
+// isGenericKeyFinding reports whether the gitleaks finding came from a
+// generic high-entropy credential rule (e.g. generic-api-key) rather than a
+// provider-specific rule with a distinctive shape (AWS, Stripe, PEM, …).
+func isGenericKeyFinding(gf report.Finding) bool {
+	ruleID := strings.ToLower(gf.RuleID)
+	desc := strings.ToLower(gf.Description)
+	return strings.Contains(ruleID, "generic") || strings.Contains(desc, "generic api key")
+}
+
+// pinFileSegments are path segments that mark a file as carrying content
+// pins — digests, checksums, snapshot tokens — rather than credentials.
+var pinFileSegments = map[string]bool{
+	"pins": true, "pin": true, "checksums": true, "checksum": true,
+	"shasums": true, "sha256sums": true, "snapshots": true, "snapshot": true,
+	"locks": true, "lock": true, "integrity": true,
+}
+
+// isPinOrChecksumFile reports whether the file is a pin/checksum/snapshot/lock
+// artifact whose high-entropy values are content pins, not secrets (e.g.
+// tear.pins.json, package-lock.json, SHA256SUMS, Cargo.lock).
+func isPinOrChecksumFile(relPath string) bool {
+	base := strings.ToLower(path.Base(strings.ReplaceAll(relPath, "\\", "/")))
+	for _, seg := range strings.FieldsFunc(base, func(r rune) bool {
+		return !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'))
+	}) {
+		if pinFileSegments[seg] {
 			return true
 		}
 	}

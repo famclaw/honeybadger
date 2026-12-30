@@ -173,6 +173,127 @@ func TestRunSupplyChain_Patterns(t *testing.T) {
 	}
 }
 
+// TestRunSupplyChain_StaticModuleRefsNotTraversal is the regression test for
+// issue #142 pattern 3: static module references (import … from, require,
+// include_str!/include_bytes!, new URL(…, import.meta.url)) name a relative
+// path at build time and must not be reported as runtime path traversal
+// (MEDIUM+). Runtime reads keep the rule severity.
+func TestRunSupplyChain_StaticModuleRefsNotTraversal(t *testing.T) {
+	rs, err := rules.Load("")
+	if err != nil {
+		t.Fatalf("loading rules: %v", err)
+	}
+	opts := scan.Options{Rules: rs}
+
+	tests := []struct {
+		name         string
+		filename     string
+		content      string
+		wantSeverity string // severity of the sc-path-traversal finding, "" = no finding
+	}{
+		{
+			name:         "ES import from relative path",
+			filename:     "crates/x/tests/step-curves.tear.ts",
+			content:      `import { loadSculta } from "../../../lib/index.mjs";`,
+			wantSeverity: "INFO",
+		},
+		{
+			name:         "bare relative import",
+			filename:     "src/styles.ts",
+			content:      `import "../../../styles/theme.css";`,
+			wantSeverity: "INFO",
+		},
+		{
+			name:         "CommonJS require of relative path",
+			filename:     "tools/run.js",
+			content:      `const mod = require("../../../lib/helper.cjs");`,
+			wantSeverity: "INFO",
+		},
+		{
+			name:         "Rust include_str! of relative path",
+			filename:     "crates/x/src/lib.rs",
+			content:      `const CLI_DOC: &str = include_str!("../../../docs/reference/cli.md");`,
+			wantSeverity: "INFO",
+		},
+		{
+			name:         "new URL with import.meta.url",
+			filename:     "crates/x/src/main.rs",
+			content:      `const root = fileURLToPath(new URL("../../../", import.meta.url));`,
+			wantSeverity: "INFO",
+		},
+		{
+			name:         "runtime traversal read still MEDIUM",
+			filename:     "loader.js",
+			content:      `fs.readFile("../../../etc/passwd")`,
+			wantSeverity: "MEDIUM",
+		},
+		{
+			name:         "dynamic traversal via variable still flagged",
+			filename:     "loader.js",
+			content:      `fs.readFile(userInput + "/../../../etc/passwd")`,
+			wantSeverity: "MEDIUM",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			repo := &fetch.Repo{Files: map[string][]byte{tt.filename: []byte(tt.content)}}
+			out := make(chan scan.Finding, 100)
+			Run(context.Background(), repo, opts, out, nil)
+			close(out)
+
+			var traversal []scan.Finding
+			for f := range out {
+				if f.RuleID == "sc-path-traversal" {
+					traversal = append(traversal, f)
+				}
+			}
+			if tt.wantSeverity == "" {
+				if len(traversal) != 0 {
+					t.Errorf("expected no sc-path-traversal finding, got %+v", traversal)
+				}
+				return
+			}
+			if len(traversal) == 0 {
+				t.Fatalf("expected sc-path-traversal finding at %s, got none", tt.wantSeverity)
+			}
+			if traversal[0].Severity != tt.wantSeverity {
+				t.Errorf("severity = %q, want %q (finding: %+v)", traversal[0].Severity, tt.wantSeverity, traversal[0])
+			}
+		})
+	}
+}
+
+// TestRunSupplyChain_EtcAccessInTestsDir is the regression test for issue
+// #142 pattern 2: /etc assertions in test files (tests/ directories) are test
+// material. The scanner emits the finding; the file-role downgrade to INFO
+// happens downstream in ApplyFileRoles (covered in internal/scan).
+func TestRunSupplyChain_EtcAccessInTestsDir(t *testing.T) {
+	rs, err := rules.Load("")
+	if err != nil {
+		t.Fatalf("loading rules: %v", err)
+	}
+	opts := scan.Options{Rules: rs}
+
+	repo := &fetch.Repo{Files: map[string][]byte{
+		"crates/x/tests/lane1_core_features.rs": []byte(`assert!(err.contains("/etc/passwd"));`),
+	}}
+	out := make(chan scan.Finding, 100)
+	Run(context.Background(), repo, opts, out, nil)
+	close(out)
+
+	var findings []scan.Finding
+	for f := range out {
+		findings = append(findings, f)
+	}
+	if len(findings) == 0 {
+		t.Fatal("expected the scanner to emit the finding (role downgrade happens downstream)")
+	}
+	if findings[0].RuleID != "sc-etc-access" {
+		t.Errorf("RuleID = %q, want sc-etc-access", findings[0].RuleID)
+	}
+}
+
 func TestRunSupplyChain_SkipsBinaryContent(t *testing.T) {
 	rs, err := rules.Load("")
 	if err != nil {

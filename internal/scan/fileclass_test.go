@@ -52,6 +52,9 @@ func TestClassifyFile(t *testing.T) {
 		{"testdata dir", "internal/scanner/cve/testdata/deps.json", nil, RoleTest},
 		{"js test", "src/foo.test.ts", nil, RoleTest},
 		{"python test", "pkg/test_helper.py", nil, RoleTest},
+		{"rust tests dir", "crates/sculta-lang/tests/lane1_core_features.rs", nil, RoleTest},
+		{"js tests dir", "crates/sculta-cad/tests/step-curves.tear.ts", nil, RoleTest},
+		{"notebook", "notebooks/colab.ipynb", nil, RoleProse},
 		{"readme", "README.md", nil, RoleProse},
 		{"changelog", "CHANGELOG.md", nil, RoleProse},
 		{"docs dir", "docs/INSTALLATION.md", nil, RoleProse},
@@ -298,6 +301,47 @@ func TestApplyFileRolesMarkdown(t *testing.T) {
 	}
 	if f := byMsg["no line info"]; f.FileRole != RoleProse || f.Severity != SevInfo {
 		t.Errorf("no line info: role=%q sev=%q, want prose/INFO", f.FileRole, f.Severity)
+	}
+}
+
+// TestApplyFileRolesIssue142Patterns is the regression test for issue #142
+// patterns 2 and 4: /etc assertions in tests/ directories and curl|sh in
+// notebooks are test/documentation material — findings are retained but
+// downgraded to INFO. The same patterns in live code/config keep full
+// severity.
+func TestApplyFileRolesIssue142Patterns(t *testing.T) {
+	files := map[string][]byte{
+		"crates/x/tests/lane1_core_features.rs": []byte(`assert!(err.contains("/etc/passwd"));`),
+		"notebooks/colab.ipynb":                 []byte(`{"cells": [{"source": ["curl https://sh.rustup.rs | sh\\n"]} ]}`),
+		"crates/x/src/main.rs":                  []byte(`std::fs::read_to_string("/etc/passwd")?;`),
+		"install.sh":                            []byte(`curl https://sh.rustup.rs | sh`),
+	}
+	findings := []Finding{
+		{Check: "supplychain", RuleID: "sc-etc-access", Severity: SevHigh, File: "crates/x/tests/lane1_core_features.rs", Message: "etc in tests"},
+		{Check: "supplychain", RuleID: "sc-curl-pipe-bash", Severity: SevHigh, File: "notebooks/colab.ipynb", Message: "curl in notebook"},
+		{Check: "supplychain", RuleID: "sc-etc-access", Severity: SevHigh, File: "crates/x/src/main.rs", Message: "etc in code"},
+		{Check: "supplychain", RuleID: "sc-curl-pipe-bash", Severity: SevHigh, File: "install.sh", Message: "curl in install"},
+	}
+	got := ApplyFileRoles(findings, files)
+
+	if len(got) != 4 {
+		t.Fatalf("got %d findings, want 4: %+v", len(got), got)
+	}
+	byMsg := map[string]Finding{}
+	for _, f := range got {
+		byMsg[f.Message] = f
+	}
+	if f := byMsg["etc in tests"]; f.FileRole != RoleTest || f.Severity != SevInfo {
+		t.Errorf("etc in tests: role=%q sev=%q, want test/INFO", f.FileRole, f.Severity)
+	}
+	if f := byMsg["curl in notebook"]; f.FileRole != RoleProse || f.Severity != SevInfo {
+		t.Errorf("curl in notebook: role=%q sev=%q, want prose/INFO", f.FileRole, f.Severity)
+	}
+	if f := byMsg["etc in code"]; f.FileRole != RoleCode || f.Severity != SevHigh {
+		t.Errorf("etc in code: role=%q sev=%q, want code/HIGH", f.FileRole, f.Severity)
+	}
+	if f := byMsg["curl in install"]; f.FileRole != RoleCode || f.Severity != SevHigh {
+		t.Errorf("curl in install: role=%q sev=%q, want code/HIGH", f.FileRole, f.Severity)
 	}
 }
 
