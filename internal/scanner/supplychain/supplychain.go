@@ -142,15 +142,34 @@ var staticModuleRefPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`\bnew\s+URL\s*\(\s*['"]\.\./[^'"]*['"]\s*,\s*import\.meta\.url`),
 }
 
+// runtimePathReadPatterns match runtime filesystem/process calls that resolve
+// a path at execution time. A line containing both a static module reference
+// and one of these must keep the rule's severity — the static import must not
+// mask a runtime read on the same line (e.g. minified one-line scripts).
+var runtimePathReadPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`\b(?:readFile|readFileSync|createReadStream|createWriteStream|open|openSync|readdir|readdirSync|exec|execSync|spawn|spawnSync|execFile|execFileSync)\s*\(`),
+}
+
 // isStaticModuleRef reports whether the line is a static module reference
-// rather than a runtime path traversal.
+// rather than a runtime path traversal. A static reference alone never masks
+// a runtime filesystem/process call on the same line.
 func isStaticModuleRef(line string) bool {
+	staticRef := false
 	for _, re := range staticModuleRefPatterns {
 		if re.MatchString(line) {
-			return true
+			staticRef = true
+			break
 		}
 	}
-	return false
+	if !staticRef {
+		return false
+	}
+	for _, re := range runtimePathReadPatterns {
+		if re.MatchString(line) {
+			return false
+		}
+	}
+	return true
 }
 
 // checkTyposquatsWithDictRules parses dependency names from package.json and requirements.txt

@@ -162,6 +162,27 @@ func TestRunSecrets_PinFileDigestsNotHigh(t *testing.T) {
 			wantHigh:   true,
 			wantMaxSev: "CRITICAL",
 		},
+		{
+			name:       "real key in snapshot.go source file is still HIGH",
+			file:       "internal/snapshot.go",
+			content:    `const apiKey = "` + fakeRealKey + `"`,
+			wantHigh:   true,
+			wantMaxSev: "HIGH",
+		},
+		{
+			name:       "real key in lock.ts source file is still HIGH",
+			file:       "pkg/lock.ts",
+			content:    `const apiKey = "` + fakeRealKey + `"`,
+			wantHigh:   true,
+			wantMaxSev: "HIGH",
+		},
+		{
+			name:       "real key in pins.ts source file is still HIGH",
+			file:       "pins.ts",
+			content:    `const apiKey = "` + fakeRealKey + `"`,
+			wantHigh:   true,
+			wantMaxSev: "HIGH",
+		},
 	}
 
 	for _, tt := range tests {
@@ -189,6 +210,35 @@ func TestRunSecrets_PinFileDigestsNotHigh(t *testing.T) {
 				t.Errorf("max severity rank %d exceeds %q (findings: %+v)", maxRank, tt.wantMaxSev, findings)
 			}
 		})
+	}
+}
+
+// TestIsPinOrChecksumFile covers the pin-artifact classification: data-file
+// artifacts qualify, source files with pin-ish names (snapshot.go, lock.ts,
+// pins.ts, integrity.rs) do not.
+func TestIsPinOrChecksumFile(t *testing.T) {
+	cases := []struct {
+		path string
+		want bool
+	}{
+		{"tear.pins.json", true},
+		{"package-lock.json", true},
+		{"Cargo.lock", true},
+		{"SHA256SUMS", true},
+		{"dist/checksums.txt", true},
+		{"snapshots/app.snapshot.json", true},
+		{"internal/snapshot.go", false},
+		{"pkg/lock.ts", false},
+		{"pins.ts", false},
+		{"integrity.rs", false},
+		{"pricing.json", false},
+		{"config.go", false},
+		{"main.py", false},
+	}
+	for _, c := range cases {
+		if got := isPinOrChecksumFile(c.path); got != c.want {
+			t.Errorf("isPinOrChecksumFile(%q) = %v, want %v", c.path, got, c.want)
+		}
 	}
 }
 

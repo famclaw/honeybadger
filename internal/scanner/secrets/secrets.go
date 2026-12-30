@@ -164,11 +164,25 @@ var pinFileSegments = map[string]bool{
 	"locks": true, "lock": true, "integrity": true,
 }
 
+// pinArtifactExts are the extensions of machine-generated pin artifacts.
+// Source files (snapshot.go, lock.ts, pins.rs, …) are excluded: application
+// code that hardcodes a generic high-entropy credential is a real leak and
+// must keep full severity. Extensionless artifacts (SHA256SUMS) qualify.
+var pinArtifactExts = map[string]bool{
+	".json": true, ".lock": true, ".sums": true, ".txt": true,
+	".yaml": true, ".yml": true, ".toml": true, "": true,
+}
+
 // isPinOrChecksumFile reports whether the file is a pin/checksum/snapshot/lock
 // artifact whose high-entropy values are content pins, not secrets (e.g.
-// tear.pins.json, package-lock.json, SHA256SUMS, Cargo.lock).
+// tear.pins.json, package-lock.json, SHA256SUMS, Cargo.lock). The extension
+// must be a machine-generated data file; the basename must still carry a
+// pin-ish segment. Provider-specific rules are never downgraded here.
 func isPinOrChecksumFile(relPath string) bool {
 	base := strings.ToLower(path.Base(strings.ReplaceAll(relPath, "\\", "/")))
+	if !pinArtifactExts[path.Ext(base)] {
+		return false
+	}
 	for _, seg := range strings.FieldsFunc(base, func(r rune) bool {
 		return !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'))
 	}) {

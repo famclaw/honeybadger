@@ -228,6 +228,18 @@ func TestRunSupplyChain_StaticModuleRefsNotTraversal(t *testing.T) {
 			wantSeverity: "MEDIUM",
 		},
 		{
+			name:         "static import plus runtime read on one line stays MEDIUM",
+			filename:     "minified.js",
+			content:      `import { load } from "../lib.mjs"; fs.readFileSync("../../../etc/passwd")`,
+			wantSeverity: "MEDIUM",
+		},
+		{
+			name:         "static require plus runtime read on one line stays MEDIUM",
+			filename:     "minified2.js",
+			content:      `const m = require("../lib"); fs.readFile(userInput + "/../../../etc/passwd")`,
+			wantSeverity: "MEDIUM",
+		},
+		{
 			name:         "dynamic traversal via variable still flagged",
 			filename:     "loader.js",
 			content:      `fs.readFile(userInput + "/../../../etc/passwd")`,
