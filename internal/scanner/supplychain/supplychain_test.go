@@ -204,10 +204,22 @@ func TestRunSupplyChain_StaticModuleRefsNotTraversal(t *testing.T) {
 			wantSeverity: "INFO",
 		},
 		{
-			name:         "CommonJS require of relative path",
-			filename:     "tools/run.js",
+			name:         "CommonJS require staying inside package tree",
+			filename:     "packages/a/b/c/run.js",
 			content:      `const mod = require("../../../lib/helper.cjs");`,
 			wantSeverity: "INFO",
+		},
+		{
+			name:         "require escaping package tree keeps MEDIUM",
+			filename:     "index.js",
+			content:      `const cfg = require("../../../etc/passwd");`,
+			wantSeverity: "MEDIUM",
+		},
+		{
+			name:         "require with computed path escaping tree keeps MEDIUM",
+			filename:     "skill.js",
+			content:      `const base = process.cwd(); const m = require(path.join(base, "../../../etc/shadow"));`,
+			wantSeverity: "MEDIUM",
 		},
 		{
 			name:         "Rust include_str! of relative path",

@@ -8,6 +8,7 @@ import (
 
 	"github.com/famclaw/honeybadger/internal/fetch"
 	"github.com/famclaw/honeybadger/internal/scan"
+	"github.com/zricethezav/gitleaks/v8/report"
 )
 
 // fakeSecret builds a test secret at runtime to avoid GitHub push protection
@@ -239,6 +240,42 @@ func TestIsPinOrChecksumFile(t *testing.T) {
 		if got := isPinOrChecksumFile(c.path); got != c.want {
 			t.Errorf("isPinOrChecksumFile(%q) = %v, want %v", c.path, got, c.want)
 		}
+	}
+}
+
+// TestConvertFinding_LockfileTokenNotDowngraded covers the reviewer's
+// lockfile concern: package-manager lockfiles can carry embedded registry
+// credentials (npm resolved URLs with userinfo, private-feed tokens), so a
+// generic hit inside a lockfile keeps full severity, while the same hit in a
+// narrow pin artifact (tear.pins.json) is still downgraded to INFO.
+func TestConvertFinding_LockfileTokenNotDowngraded(t *testing.T) {
+	fakeRealKey := fakeSecret("sk-prod-", "a1b2c3d4e5f6g7h8i9j0k1l2m3n4")
+	gf := report.Finding{
+		RuleID:      "generic-api-key",
+		Description: "Detected a Generic API Key, potentially exposing access to various services and sensitive operations.",
+		Secret:      fakeRealKey,
+		Match:       fakeRealKey,
+		Line:        `{"token": "` + fakeRealKey + `"}`,
+		StartLine:   1,
+	}
+
+	lockfileCases := []string{"package-lock.json", "yarn.lock", "Cargo.lock", "nested/dir/package-lock.json"}
+	for _, f := range lockfileCases {
+		got, ok := convertFinding(gf, f)
+		if !ok {
+			t.Fatalf("convertFinding(%q) skipped the finding", f)
+		}
+		if got.Severity != scan.SevHigh {
+			t.Errorf("convertFinding(%q) severity = %q, want HIGH", f, got.Severity)
+		}
+	}
+
+	pin, ok := convertFinding(gf, "tear.pins.json")
+	if !ok {
+		t.Fatal("convertFinding(tear.pins.json) skipped the finding")
+	}
+	if pin.Severity != scan.SevInfo {
+		t.Errorf("convertFinding(tear.pins.json) severity = %q, want INFO (pin-artifact downgrade)", pin.Severity)
 	}
 }
 

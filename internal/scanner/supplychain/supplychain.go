@@ -3,6 +3,7 @@ package supplychain
 import (
 	"context"
 	"fmt"
+	"path"
 	"regexp"
 	"strings"
 
@@ -79,7 +80,7 @@ func Run(ctx context.Context, repo *fetch.Repo, opts scan.Options, out chan<- sc
 		}
 	}
 
-	for path, content := range repo.Files {
+	for filePath, content := range repo.Files {
 		select {
 		case <-ctx.Done():
 			return
@@ -100,14 +101,17 @@ func Run(ctx context.Context, repo *fetch.Repo, opts scan.Options, out chan<- sc
 				}
 				if p.re.MatchString(line) {
 					sev := p.severity
-					// A static module reference (import from, require,
-					// include_str!/include_bytes!, new URL(…, import.meta.url))
-					// names a relative path at build time — it is not a runtime
-					// path traversal. Downgrade to INFO only when EVERY traversal
-					// occurrence on the line lies inside a static reference; any
-					// occurrence outside one (e.g. fs.readFileSync on a minified
-					// one-liner) keeps the rule's severity.
-					if p.ruleID == "sc-path-traversal" && allTraversalMatchesStatic(line, p.re) {
+					// A compile-time module reference (import from, bare
+					// import, include_str!/include_bytes!, new URL(…,
+					// import.meta.url)) names a relative path at build time —
+					// it is not a runtime path traversal. require("../…")
+					// resolves at runtime: downgraded only when the resolved
+					// path stays inside the package tree. Downgrade to INFO
+					// only when EVERY traversal occurrence on the line lies
+					// inside one of those; any occurrence outside (e.g.
+					// fs.readFileSync on a minified one-liner) keeps the
+					// rule's severity.
+					if p.ruleID == "sc-path-traversal" && allTraversalMatchesStatic(line, filePath, p.re) {
 						sev = scan.SevInfo
 					}
 					// Piping a download from an official toolchain installer host
@@ -126,7 +130,7 @@ func Run(ctx context.Context, repo *fetch.Repo, opts scan.Options, out chan<- sc
 						RuleID:      p.ruleID,
 						MoreInfoURL: p.moreInfoURL,
 						References:  p.references,
-						File:        path,
+						File:        filePath,
 						Line:        lineNum + 1,
 						Message:     p.message,
 						Snippet:     scan.Redact(strings.TrimSpace(line), 120),
@@ -140,27 +144,34 @@ func Run(ctx context.Context, repo *fetch.Repo, opts scan.Options, out chan<- sc
 	checkTyposquatsWithDictRules(repo, out, dictRules)
 }
 
-// staticModuleRefPatterns match static module references that name a relative
-// path at build time: ES import/export … from "../…", bare import "../…",
-// require("../…"), Rust include_str!/include_bytes!("../…"), and
+// staticModuleRefPatterns match compile-time module references that name a
+// relative path: ES import/export … from "../…", bare import "../…",
+// Rust include_str!/include_bytes!("../…"), and
 // new URL("../…", import.meta.url). Each pattern spans the full quoted path
 // so traversal matches inside the reference can be tested for containment.
-// These are not runtime path traversals.
+// These are resolved by the language toolchain, not by application code —
+// they are not runtime path traversals.
 var staticModuleRefPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`\b(?:import|export)\b[^\n]*?\bfrom\s*['"]\.\./[^'"]*['"]`),
 	regexp.MustCompile(`\bimport\s*['"]\.\./[^'"]*['"]`),
-	regexp.MustCompile(`\brequire\s*\(\s*['"]\.\./[^'"]*['"]`),
 	regexp.MustCompile(`\binclude_(?:str|bytes)!\s*\(\s*['"]\.\./[^'"]*['"]`),
 	regexp.MustCompile(`\bnew\s+URL\s*\(\s*['"]\.\./[^'"]*['"]\s*,\s*import\.meta\.url`),
 }
 
+// requireRefPattern matches a literal require("../…") call and captures the
+// path. require() resolves and reads at runtime, so a traversal inside it is
+// a runtime file read: downgraded only when the resolved path stays inside
+// the package tree (see requireStaysInTree).
+var requireRefPattern = regexp.MustCompile(`\brequire\s*\(\s*['"](\.\./[^'"]*)['"]`)
+
 // allTraversalMatchesStatic inverts the guard deliberately: instead of
 // enumerating runtime calls (a denylist that is always incomplete —
 // writeFileSync, appendFile, fs.promises.*, …), it downgrades only when every
-// occurrence of the rule's traversal pattern on the line lies inside a static
-// module reference span. Any occurrence outside one — including runtime reads
-// by unlisted APIs — keeps the rule's severity.
-func allTraversalMatchesStatic(line string, traversalRE *regexp.Regexp) bool {
+// occurrence of the rule's traversal pattern on the line lies inside a
+// compile-time module reference span, or inside a require("../…") whose
+// resolved path stays inside the package tree. Any occurrence outside those
+// — including runtime reads by unlisted APIs — keeps the rule's severity.
+func allTraversalMatchesStatic(line, filePath string, traversalRE *regexp.Regexp) bool {
 	matches := traversalRE.FindAllStringIndex(line, -1)
 	if len(matches) == 0 {
 		return false
@@ -170,18 +181,39 @@ func allTraversalMatchesStatic(line string, traversalRE *regexp.Regexp) bool {
 		spans = append(spans, re.FindAllStringIndex(line, -1)...)
 	}
 	for _, m := range matches {
-		covered := false
-		for _, s := range spans {
-			if m[0] >= s[0] && m[1] <= s[1] {
-				covered = true
-				break
-			}
+		if spanContains(spans, m) || requireStaysInTree(line, filePath, m) {
+			continue
 		}
-		if !covered {
-			return false
-		}
+		return false
 	}
 	return true
+}
+
+func spanContains(spans [][]int, m []int) bool {
+	for _, s := range spans {
+		if m[0] >= s[0] && m[1] <= s[1] {
+			return true
+		}
+	}
+	return false
+}
+
+// requireStaysInTree reports whether the traversal match m lies inside a
+// literal require("../…") call whose resolved path stays inside the package
+// tree — i.e. does not climb above the repository root. A require that
+// resolves outside the tree (e.g. require("../../../etc/passwd")) is a
+// runtime read of a foreign file and keeps the rule's severity.
+func requireStaysInTree(line, filePath string, m []int) bool {
+	for _, sm := range requireRefPattern.FindAllStringSubmatchIndex(line, -1) {
+		if m[0] < sm[0] || m[1] > sm[1] {
+			continue
+		}
+		resolved := path.Join(path.Dir(filePath), line[sm[2]:sm[3]])
+		if !strings.HasPrefix(resolved, "../") {
+			return true
+		}
+	}
+	return false
 }
 
 // knownInstallerHosts are official toolchain installer domains whose

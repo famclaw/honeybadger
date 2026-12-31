@@ -72,12 +72,14 @@ func convertFinding(gf report.Finding, relPath string) (scan.Finding, bool) {
 		sev = reduceSeverity(sev)
 	}
 
-	// Pin/checksum/snapshot/lock files carry content pins (digests, snapshot
+	// Pin/checksum/snapshot files carry content pins (digests, snapshot
 	// tokens), not credentials. A generic high-entropy hit there is downgraded
 	// to INFO: still reported and annotated, never verdict-escalating.
+	// Package-manager lockfiles are excluded (see isLockfile): they can carry
+	// embedded registry credentials and keep full severity.
 	// Provider-specific rules (AWS, Stripe, …) keep their severity — a real
 	// leaked key in a pins file is still a leak.
-	if sev != scan.SevInfo && isGenericKeyFinding(gf) && isPinOrChecksumFile(relPath) {
+	if sev != scan.SevInfo && isGenericKeyFinding(gf) && isPinOrChecksumFile(relPath) && !isLockfile(relPath) {
 		sev = scan.SevInfo
 	}
 
@@ -154,6 +156,24 @@ func isGenericKeyFinding(gf report.Finding) bool {
 	ruleID := strings.ToLower(gf.RuleID)
 	desc := strings.ToLower(gf.Description)
 	return strings.Contains(ruleID, "generic") || strings.Contains(desc, "generic api key")
+}
+
+// lockfileBases are package-manager lockfiles. They can carry embedded
+// registry credentials — npm resolved URLs of the form
+// https://<user>:<token>@host, or tokens written by private-feed tooling —
+// so generic hits inside them are never downgraded; they keep full severity.
+var lockfileBases = map[string]bool{
+	"package-lock.json": true, "yarn.lock": true, "cargo.lock": true,
+	"pnpm-lock.yaml": true, "pnpm-lock.yml": true, "composer.lock": true,
+	"gemfile.lock": true, "poetry.lock": true, "uv.lock": true,
+	"go.sum": true, "mix.lock": true, "pubspec.lock": true,
+	"gradle.lockfile": true, "conan.lock": true,
+}
+
+// isLockfile reports whether relPath names a package-manager lockfile.
+func isLockfile(relPath string) bool {
+	base := strings.ToLower(path.Base(strings.ReplaceAll(relPath, "\\", "/")))
+	return lockfileBases[base]
 }
 
 // pinFileSegments are path segments that mark a file as carrying content
