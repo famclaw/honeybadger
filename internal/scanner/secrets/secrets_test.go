@@ -8,6 +8,7 @@ import (
 
 	"github.com/famclaw/honeybadger/internal/fetch"
 	"github.com/famclaw/honeybadger/internal/scan"
+	"github.com/zricethezav/gitleaks/v8/report"
 )
 
 // fakeSecret builds a test secret at runtime to avoid GitHub push protection
@@ -107,6 +108,175 @@ func runSecretsScanner(t *testing.T, repo *fetch.Repo) []scan.Finding {
 		t.Logf("scanner runtime error: %s", e.Message)
 	}
 	return findings
+}
+
+// TestRunSecrets_PinFileDigestsNotHigh is the regression test for issue #142
+// pattern 1: pin/checksum/snapshot/lock files carry content pins (SHA-256
+// digests, snapshot tokens), not credentials. Generic high-entropy hits there
+// must not be HIGH/FAIL, while a real API key in ordinary code still is.
+func TestRunSecrets_PinFileDigestsNotHigh(t *testing.T) {
+	// Build fake values at runtime — these are NOT real secrets.
+	fakeHex64 := fakeSecret(strings.Repeat("a1b2c3d4e5f60718", 4)) // 64 hex chars
+	fakeHex40 := fakeSecret(strings.Repeat("a1b2c3d4e5", 4))       // 40 hex chars
+	fakeSnapshotToken := fakeSecret("tpbt1_", "VFBCVAEB", "sxiADk5zZUMBAAIEAAAAAGR2Rn8")
+	fakeRealKey := fakeSecret("sk-prod-", "a1b2c3d4e5f6g7h8i9j0k1l2m3n4")
+
+	tests := []struct {
+		name       string
+		file       string
+		content    string
+		wantHigh   bool // expect at least one HIGH-or-above finding
+		wantMaxSev string
+	}{
+		{
+			name:       "64-char hex digest in pins.json is not HIGH",
+			file:       "snapshots/app.pins.json",
+			content:    `{"token": "` + fakeHex64 + `"}`,
+			wantHigh:   false,
+			wantMaxSev: "INFO",
+		},
+		{
+			name:       "40-char hex digest in checksums.json is not HIGH",
+			file:       "dist/checksums.json",
+			content:    `{"digest": "` + fakeHex40 + `"}`,
+			wantHigh:   false,
+			wantMaxSev: "INFO",
+		},
+		{
+			name:       "snapshot token in tear.pins.json is not HIGH",
+			file:       "tear.pins.json",
+			content:    `{"token": "` + fakeSnapshotToken + `"}`,
+			wantHigh:   false,
+			wantMaxSev: "INFO",
+		},
+		{
+			name:       "real API key in ordinary config file is still HIGH",
+			file:       "config.go",
+			content:    `const apiKey = "` + fakeRealKey + `"`,
+			wantHigh:   true,
+			wantMaxSev: "HIGH",
+		},
+		{
+			name:       "AWS key in pins file keeps CRITICAL severity",
+			file:       "snapshots/aws.pins.json",
+			content:    `{"token": "` + fakeSecret("AKIA", "R7MYB2VN", "KCZW3Q5X") + `"}`,
+			wantHigh:   true,
+			wantMaxSev: "CRITICAL",
+		},
+		{
+			name:       "real key in snapshot.go source file is still HIGH",
+			file:       "internal/snapshot.go",
+			content:    `const apiKey = "` + fakeRealKey + `"`,
+			wantHigh:   true,
+			wantMaxSev: "HIGH",
+		},
+		{
+			name:       "real key in lock.ts source file is still HIGH",
+			file:       "pkg/lock.ts",
+			content:    `const apiKey = "` + fakeRealKey + `"`,
+			wantHigh:   true,
+			wantMaxSev: "HIGH",
+		},
+		{
+			name:       "real key in pins.ts source file is still HIGH",
+			file:       "pins.ts",
+			content:    `const apiKey = "` + fakeRealKey + `"`,
+			wantHigh:   true,
+			wantMaxSev: "HIGH",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			repo := &fetch.Repo{
+				URL:      "https://github.com/test/test",
+				Owner:    "test",
+				Name:     "test",
+				Platform: "github",
+				Files:    map[string][]byte{tt.file: []byte(tt.content)},
+			}
+			findings := runSecretsScanner(t, repo)
+
+			maxRank := 0
+			for _, f := range findings {
+				if r := scan.SeverityRank(f.Severity); r > maxRank {
+					maxRank = r
+				}
+			}
+			highFound := maxRank >= scan.SeverityRank("HIGH")
+			if highFound != tt.wantHigh {
+				t.Errorf("high-or-above finding = %v, want %v (findings: %+v)", highFound, tt.wantHigh, findings)
+			}
+			if tt.wantMaxSev != "" && maxRank > scan.SeverityRank(tt.wantMaxSev) {
+				t.Errorf("max severity rank %d exceeds %q (findings: %+v)", maxRank, tt.wantMaxSev, findings)
+			}
+		})
+	}
+}
+
+// TestIsPinOrChecksumFile covers the pin-artifact classification: data-file
+// artifacts qualify, source files with pin-ish names (snapshot.go, lock.ts,
+// pins.ts, integrity.rs) do not.
+func TestIsPinOrChecksumFile(t *testing.T) {
+	cases := []struct {
+		path string
+		want bool
+	}{
+		{"tear.pins.json", true},
+		{"package-lock.json", true},
+		{"Cargo.lock", true},
+		{"SHA256SUMS", true},
+		{"dist/checksums.txt", true},
+		{"snapshots/app.snapshot.json", true},
+		{"internal/snapshot.go", false},
+		{"pkg/lock.ts", false},
+		{"pins.ts", false},
+		{"integrity.rs", false},
+		{"pricing.json", false},
+		{"config.go", false},
+		{"main.py", false},
+	}
+	for _, c := range cases {
+		if got := isPinOrChecksumFile(c.path); got != c.want {
+			t.Errorf("isPinOrChecksumFile(%q) = %v, want %v", c.path, got, c.want)
+		}
+	}
+}
+
+// TestConvertFinding_LockfileTokenNotDowngraded covers the reviewer's
+// lockfile concern: package-manager lockfiles can carry embedded registry
+// credentials (npm resolved URLs with userinfo, private-feed tokens), so a
+// generic hit inside a lockfile keeps full severity, while the same hit in a
+// narrow pin artifact (tear.pins.json) is still downgraded to INFO.
+func TestConvertFinding_LockfileTokenNotDowngraded(t *testing.T) {
+	fakeRealKey := fakeSecret("sk-prod-", "a1b2c3d4e5f6g7h8i9j0k1l2m3n4")
+	gf := report.Finding{
+		RuleID:      "generic-api-key",
+		Description: "Detected a Generic API Key, potentially exposing access to various services and sensitive operations.",
+		Secret:      fakeRealKey,
+		Match:       fakeRealKey,
+		Line:        `{"token": "` + fakeRealKey + `"}`,
+		StartLine:   1,
+	}
+
+	lockfileCases := []string{"package-lock.json", "yarn.lock", "Cargo.lock", "nested/dir/package-lock.json"}
+	for _, f := range lockfileCases {
+		got, ok := convertFinding(gf, f)
+		if !ok {
+			t.Fatalf("convertFinding(%q) skipped the finding", f)
+		}
+		if got.Severity != scan.SevHigh {
+			t.Errorf("convertFinding(%q) severity = %q, want HIGH", f, got.Severity)
+		}
+	}
+
+	pin, ok := convertFinding(gf, "tear.pins.json")
+	if !ok {
+		t.Fatal("convertFinding(tear.pins.json) skipped the finding")
+	}
+	if pin.Severity != scan.SevInfo {
+		t.Errorf("convertFinding(tear.pins.json) severity = %q, want INFO (pin-artifact downgrade)", pin.Severity)
+	}
 }
 
 func TestRunSecrets(t *testing.T) {
