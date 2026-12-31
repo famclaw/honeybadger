@@ -227,10 +227,13 @@ var testDirSegments = map[string]bool{
 	"__tests__": true, "__mocks__": true, "tests": true,
 }
 
-// docExts are file extensions treated as documentation/prose.
+// docExts are file extensions treated as documentation/prose. Notebooks
+// (.ipynb) are deliberately absent: they are executable content — cells run
+// code — so findings inside them keep full severity. The benign
+// curl|sh-of-known-installer case is downgraded at the scanner level
+// (see supplychain.knownInstallerHosts), not by file role.
 var docExts = map[string]bool{
 	".md": true, ".markdown": true, ".rst": true, ".txt": true, ".adoc": true,
-	".ipynb": true,
 }
 
 // docBasenames are extensionless files treated as documentation.

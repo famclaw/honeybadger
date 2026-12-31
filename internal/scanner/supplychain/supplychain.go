@@ -103,10 +103,20 @@ func Run(ctx context.Context, repo *fetch.Repo, opts scan.Options, out chan<- sc
 					// A static module reference (import from, require,
 					// include_str!/include_bytes!, new URL(…, import.meta.url))
 					// names a relative path at build time — it is not a runtime
-					// path traversal. Downgrade to INFO: annotated, never
-					// verdict-escalating. Runtime reads (fs.readFile, open) keep
-					// the rule's severity.
-					if p.ruleID == "sc-path-traversal" && isStaticModuleRef(line) {
+					// path traversal. Downgrade to INFO only when EVERY traversal
+					// occurrence on the line lies inside a static reference; any
+					// occurrence outside one (e.g. fs.readFileSync on a minified
+					// one-liner) keeps the rule's severity.
+					if p.ruleID == "sc-path-traversal" && allTraversalMatchesStatic(line, p.re) {
+						sev = scan.SevInfo
+					}
+					// Piping a download from an official toolchain installer host
+					// (rustup, deno, uv, …) is the canonical install command, in
+					// notebooks and scripts alike — INFO, never verdict-escalating.
+					// Any other host keeps full severity, so a malicious cell that
+					// pipes an untrusted URL into a shell still escalates.
+					if (p.ruleID == "sc-curl-pipe-bash" || p.ruleID == "sc-wget-pipe-bash") &&
+						isKnownInstallerPipe(p.re.FindString(line)) {
 						sev = scan.SevInfo
 					}
 					out <- scan.Finding{
@@ -133,43 +143,73 @@ func Run(ctx context.Context, repo *fetch.Repo, opts scan.Options, out chan<- sc
 // staticModuleRefPatterns match static module references that name a relative
 // path at build time: ES import/export … from "../…", bare import "../…",
 // require("../…"), Rust include_str!/include_bytes!("../…"), and
-// new URL("../…", import.meta.url). These are not runtime path traversals.
+// new URL("../…", import.meta.url). Each pattern spans the full quoted path
+// so traversal matches inside the reference can be tested for containment.
+// These are not runtime path traversals.
 var staticModuleRefPatterns = []*regexp.Regexp{
-	regexp.MustCompile(`\b(?:import|export)\b[^\n]*?\bfrom\s*['"]\.\./`),
-	regexp.MustCompile(`\bimport\s*['"]\.\./`),
-	regexp.MustCompile(`\brequire\s*\(\s*['"]\.\./`),
-	regexp.MustCompile(`\binclude_(?:str|bytes)!\s*\(\s*['"]\.\./`),
+	regexp.MustCompile(`\b(?:import|export)\b[^\n]*?\bfrom\s*['"]\.\./[^'"]*['"]`),
+	regexp.MustCompile(`\bimport\s*['"]\.\./[^'"]*['"]`),
+	regexp.MustCompile(`\brequire\s*\(\s*['"]\.\./[^'"]*['"]`),
+	regexp.MustCompile(`\binclude_(?:str|bytes)!\s*\(\s*['"]\.\./[^'"]*['"]`),
 	regexp.MustCompile(`\bnew\s+URL\s*\(\s*['"]\.\./[^'"]*['"]\s*,\s*import\.meta\.url`),
 }
 
-// runtimePathReadPatterns match runtime filesystem/process calls that resolve
-// a path at execution time. A line containing both a static module reference
-// and one of these must keep the rule's severity — the static import must not
-// mask a runtime read on the same line (e.g. minified one-line scripts).
-var runtimePathReadPatterns = []*regexp.Regexp{
-	regexp.MustCompile(`\b(?:readFile|readFileSync|createReadStream|createWriteStream|open|openSync|readdir|readdirSync|exec|execSync|spawn|spawnSync|execFile|execFileSync)\s*\(`),
-}
-
-// isStaticModuleRef reports whether the line is a static module reference
-// rather than a runtime path traversal. A static reference alone never masks
-// a runtime filesystem/process call on the same line.
-func isStaticModuleRef(line string) bool {
-	staticRef := false
-	for _, re := range staticModuleRefPatterns {
-		if re.MatchString(line) {
-			staticRef = true
-			break
-		}
-	}
-	if !staticRef {
+// allTraversalMatchesStatic inverts the guard deliberately: instead of
+// enumerating runtime calls (a denylist that is always incomplete —
+// writeFileSync, appendFile, fs.promises.*, …), it downgrades only when every
+// occurrence of the rule's traversal pattern on the line lies inside a static
+// module reference span. Any occurrence outside one — including runtime reads
+// by unlisted APIs — keeps the rule's severity.
+func allTraversalMatchesStatic(line string, traversalRE *regexp.Regexp) bool {
+	matches := traversalRE.FindAllStringIndex(line, -1)
+	if len(matches) == 0 {
 		return false
 	}
-	for _, re := range runtimePathReadPatterns {
-		if re.MatchString(line) {
+	var spans [][]int
+	for _, re := range staticModuleRefPatterns {
+		spans = append(spans, re.FindAllStringIndex(line, -1)...)
+	}
+	for _, m := range matches {
+		covered := false
+		for _, s := range spans {
+			if m[0] >= s[0] && m[1] <= s[1] {
+				covered = true
+				break
+			}
+		}
+		if !covered {
 			return false
 		}
 	}
 	return true
+}
+
+// knownInstallerHosts are official toolchain installer domains whose
+// curl|sh / wget|sh one-liners are the canonical install command. Piping
+// these is expected usage, not a threat — downgraded to INFO. Any other host
+// keeps full severity, including inside notebooks.
+var knownInstallerHosts = map[string]bool{
+	"sh.rustup.rs":   true,
+	"rustup.rs":      true,
+	"deno.land":      true,
+	"astral.sh":      true,
+	"bun.sh":         true,
+	"get.ollama.com": true,
+	"ollama.com":     true,
+	"get.pnpm.io":    true,
+}
+
+// installerURLPattern matches an http(s) URL and captures its host.
+var installerURLPattern = regexp.MustCompile(`https?://([^/'"\s|]+)`)
+
+// isKnownInstallerPipe reports whether the matched curl|sh / wget|sh segment
+// pipes a download from a known toolchain installer host.
+func isKnownInstallerPipe(matchedSegment string) bool {
+	m := installerURLPattern.FindStringSubmatch(matchedSegment)
+	if m == nil {
+		return false
+	}
+	return knownInstallerHosts[strings.ToLower(m[1])]
 }
 
 // checkTyposquatsWithDictRules parses dependency names from package.json and requirements.txt
